@@ -1,0 +1,50 @@
+name: Concordium
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "concordium/**"
+      - "scripts/ccd-test.sh"
+      - "tools/mutate_ccd.py"
+      - "rust-toolchain.toml"
+      - ".github/workflows/concordium.yml"
+  pull_request:
+    paths:
+      - "concordium/**"
+      - "scripts/ccd-test.sh"
+      - "tools/mutate_ccd.py"
+      - "rust-toolchain.toml"
+      - ".github/workflows/concordium.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # No secrets and no network beyond crates: the tests run on
+    # concordium-smart-contract-testing's local chain.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            concordium/target/
+          key: ccd-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'concordium/Cargo.lock') }}
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Format
+        working-directory: concordium
+        run: cargo fmt --all --check
+      - name: Contracts (wasm32v1-none) and tests
+        run: scripts/ccd-test.sh --locked
+      - name: Clippy
+        working-directory: concordium
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

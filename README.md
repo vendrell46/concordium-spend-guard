@@ -1,3 +1,9 @@
+# concordium-spend-guard
+
+**Work in progress for the [Concordium Trusted Agents Hackathon](https://www.encodeclub.com/programmes/concordium-trusted-agents-hackathon) (19 Nov to 9 Dec 2026).** This repository began as a copy of near-spend-guard at `9178176`, the commit judged at NEAR HACKATHON. Everything after that commit is Concordium work: the contracts are in [concordium/](concordium/README.md). The rest of this README still describes the NEAR guard, and will be rewritten for Concordium.
+
+---
+
 # near-spend-guard
 
 An on-chain spending guard for AI agents on NEAR: caps that hold under parallel requests, and approvals that cover one exact payment.

@@ -1,0 +1,13 @@
+[package]
+name = "registry-view"
+version = "0.1.0"
+description = "Wire types for the CIS-8004 agentOf answer, as the testnet registry <12802,0> returns it"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+concordium-std.workspace = true
+
+[dev-dependencies]

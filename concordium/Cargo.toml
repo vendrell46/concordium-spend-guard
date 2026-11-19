@@ -1,0 +1,25 @@
+# The Concordium contracts. A workspace of their own, so the NEAR workspace at
+# the root keeps its dependencies and lockfile, and these build for
+# `wasm32v1-none` (the target cargo-concordium 5 uses).
+[workspace]
+members = ["registry-view", "mock-registry", "guard"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/vendrell46/concordium-spend-guard"
+
+[workspace.dependencies]
+concordium-std = { version = "=11.0.0", default-features = false, features = ["bump_alloc"] }
+concordium-smart-contract-testing = "=5.0.0"
+registry-view = { path = "registry-view" }
+
+[profile.release]
+codegen-units = 1
+opt-level = "s"
+lto = true
+debug = false
+panic = "abort"
+overflow-checks = true

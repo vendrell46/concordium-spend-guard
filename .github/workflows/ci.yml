@@ -3,7 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    # Concordium-only changes run concordium.yml instead.
+    paths-ignore:
+      - "concordium/**"
+      - "scripts/ccd-test.sh"
+      - "tools/mutate_ccd.py"
+      - ".github/workflows/concordium.yml"
   pull_request:
+    paths-ignore:
+      - "concordium/**"
+      - "scripts/ccd-test.sh"
+      - "tools/mutate_ccd.py"
+      - ".github/workflows/concordium.yml"
 
 permissions:
   contents: read

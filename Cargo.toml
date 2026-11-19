@@ -5,6 +5,8 @@ members = [
     "contracts/test-token",
     "sandbox-tests",
 ]
+# The Concordium contracts are a workspace of their own (concordium/Cargo.toml).
+exclude = ["concordium"]
 resolver = "3"
 
 [workspace.package]

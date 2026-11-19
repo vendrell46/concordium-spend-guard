@@ -1,0 +1,15 @@
+[package]
+name = "cis8004-mock"
+version = "0.1.0"
+description = "Test-only CIS-8004 registry written from the spec and the testnet answers; never for mainnet"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+concordium-std.workspace = true
+registry-view.workspace = true

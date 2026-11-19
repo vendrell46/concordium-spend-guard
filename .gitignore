@@ -1,4 +1,5 @@
 /target
+/concordium/target
 .env*
 *.key
 neardev/

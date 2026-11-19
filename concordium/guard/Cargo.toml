@@ -1,0 +1,22 @@
+[package]
+name = "ccd-spend-guard"
+version = "0.1.0"
+description = "Spend guard for an AI agent's CCD: caps, registry-checked payees, payload-bound human approval"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+concordium-std.workspace = true
+registry-view.workspace = true
+
+[dev-dependencies]
+concordium-smart-contract-testing.workspace = true
+cis8004-mock = { path = "../mock-registry" }
+# Already in the tree through the testing library; an independent hash for
+# the payload-hash test.
+sha2 = "=0.10.9"
