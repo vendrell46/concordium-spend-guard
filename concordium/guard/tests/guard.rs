@@ -5,8 +5,9 @@
 //! (`cases/payee/REGISTRY_*`).
 
 use ccd_spend_guard::{
-    Error, GuardEvent, HoldReason, MAX_PENDING, Outcome, PAYLOAD_DOMAIN, PayMode, PayParams,
-    PaymentPayload, Pending, Policy, RefusalReason, SLOT_MS, WINDOW_SLOTS, WithdrawParams,
+    CancelReason, Error, GuardEvent, HoldReason, MAX_PENDING, Outcome, PAYLOAD_DOMAIN, PayMode,
+    PayParams, PaymentPayload, Pending, Policy, RefusalReason, SLOT_MS, WINDOW_SLOTS,
+    WithdrawParams,
 };
 use cis8004_mock::{Mode, RegisterParam, RevokeParam, SetAgentWalletParam, TransferParam};
 use concordium_smart_contract_testing::*;
@@ -28,6 +29,8 @@ const MALLORY: AccountAddress = AccountAddress([6; 32]);
 const NEW_OWNER: AccountAddress = AccountAddress([7; 32]);
 const SELLER_NEW_WALLET: AccountAddress = AccountAddress([8; 32]);
 const REG_ADMIN: AccountAddress = AccountAddress([9; 32]);
+const NEW_AGENT: AccountAddress = AccountAddress([10; 32]);
+const NEW_APPROVER: AccountAddress = AccountAddress([11; 32]);
 
 const START_MS: u64 = 1_795_000_000_000;
 const HOUR: u64 = 3_600_000;
@@ -52,6 +55,7 @@ struct World {
     guard: ContractAddress,
     registry: ContractAddress,
     guard_mod: ModuleReference,
+    mock_mod: ModuleReference,
 }
 
 fn deploy(chain: &mut Chain, file: &str) -> ModuleReference {
@@ -76,6 +80,8 @@ impl World {
             NEW_OWNER,
             SELLER_NEW_WALLET,
             REG_ADMIN,
+            NEW_AGENT,
+            NEW_APPROVER,
         ] {
             chain.create_account(Account::new(acc, ccd(10_000)));
         }
@@ -100,6 +106,7 @@ impl World {
             guard: ContractAddress::new(u64::MAX, 0),
             registry,
             guard_mod,
+            mock_mod: mock,
         };
         w.guard = w.new_guard(registry);
         assert_eq!(w.register(SELLER, Some(SELLER)), SELLER_AGENT);
@@ -878,15 +885,19 @@ fn paused_refuses_and_approvals_wait() {
         w.update(APPROVER, g, "setPaused", &true, Amount::zero()),
         Error::NotOwner,
     );
-    w.update(OWNER, g, "setPaused", &true, Amount::zero())
-        .unwrap();
+    assert_eq!(
+        w.owner_do("setPaused", &true),
+        [GuardEvent::PausedSet { paused: true }]
+    );
     assert_eq!(
         refused(&w.pay(SELLER_AGENT, SELLER, ccd(10))),
         RefusalReason::Paused
     );
     rejected_with(w.approve_as(APPROVER, &payload), Error::Paused);
-    w.update(OWNER, g, "setPaused", &false, Amount::zero())
-        .unwrap();
+    assert_eq!(
+        w.owner_do("setPaused", &false),
+        [GuardEvent::PausedSet { paused: false }]
+    );
     assert!(matches!(
         w.approve_as(APPROVER, &payload).unwrap().0,
         Outcome::Paid { .. }
@@ -1295,4 +1306,448 @@ fn a_payment_costs_little_energy() {
             r.energy_used.energy
         );
     }
+}
+
+// ---------- roles change, limits stay (night 2) ----------
+
+impl World {
+    /// An owner call to the guard that must go through; its events.
+    fn owner_do<P: Serial>(&mut self, entrypoint: &str, param: &P) -> Vec<GuardEvent> {
+        let g = self.guard;
+        let ok = self
+            .update(OWNER, g, entrypoint, param, Amount::zero())
+            .unwrap_or_else(|e| panic!("{entrypoint}: {:?}", e.kind));
+        events(&ok)
+    }
+
+    /// A second mock registry, whose agent ids also start at 0.
+    fn another_registry(&mut self) -> ContractAddress {
+        self.chain
+            .contract_init(
+                Signer::with_one_key(),
+                REG_ADMIN,
+                ENERGY,
+                InitContractPayload {
+                    mod_ref: self.mock_mod,
+                    init_name: OwnedContractName::new_unchecked("init_cis8004_mock".into()),
+                    param: OwnedParameter::empty(),
+                    amount: Amount::zero(),
+                },
+            )
+            .expect("second registry")
+            .contract_address
+    }
+
+    fn register_on(
+        &mut self,
+        registry: ContractAddress,
+        owner: AccountAddress,
+        wallet: Option<AccountAddress>,
+    ) -> AgentTokenId {
+        self.chain
+            .contract_update(
+                Signer::with_one_key(),
+                owner,
+                Address::Account(owner),
+                ENERGY,
+                UpdateContractPayload {
+                    address: registry,
+                    receive_name: OwnedReceiveName::new_unchecked("cis8004_mock.register".into()),
+                    message: OwnedParameter::from_serial(&RegisterParam {
+                        agent_uri: None,
+                        external_reference: None,
+                        agent_wallet: wallet,
+                    })
+                    .unwrap(),
+                    amount: Amount::zero(),
+                },
+            )
+            .expect("register")
+            .parse_return_value()
+            .unwrap()
+    }
+
+    fn pending_ids(&self) -> Vec<u64> {
+        self.view("pendingIds", &())
+    }
+
+    fn prune(&mut self, sender: AccountAddress) -> (u32, Vec<GuardEvent>) {
+        let g = self.guard;
+        let ok = self
+            .update(sender, g, "pruneExpired", &(), Amount::zero())
+            .expect("pruneExpired");
+        (ok.parse_return_value().unwrap(), events(&ok))
+    }
+}
+
+#[test]
+fn init_records_the_configuration() {
+    let w = World::new();
+    let mut chain = w.chain;
+    let ok = chain
+        .contract_init(
+            Signer::with_one_key(),
+            OWNER,
+            ENERGY,
+            InitContractPayload {
+                mod_ref: w.guard_mod,
+                init_name: OwnedContractName::new_unchecked("init_ccd_spend_guard".into()),
+                param: OwnedParameter::from_serial(&ccd_spend_guard::InitParams {
+                    agent: AGENT,
+                    approver: APPROVER,
+                    registry: w.registry,
+                    policy: policy(),
+                })
+                .unwrap(),
+                amount: Amount::zero(),
+            },
+        )
+        .unwrap();
+    let logged: Vec<GuardEvent> = ok
+        .events
+        .iter()
+        .map(|e| e.parse().expect("event parses"))
+        .collect();
+    assert_eq!(
+        logged,
+        [GuardEvent::Initialized {
+            owner: OWNER,
+            agent: AGENT,
+            approver: APPROVER,
+            registry: w.registry,
+            policy: policy(),
+        }]
+    );
+}
+
+#[test]
+fn cap_survives_key_rotation() {
+    // agent-money-corpus cases/cap-reset/CAP_SURVIVES_KEY_ROTATION: a new key
+    // starts from what was already paid.
+    let mut w = World::new();
+    for amount in [ccd(50), ccd(50), ccd(20)] {
+        assert!(matches!(
+            w.pay(SELLER_AGENT, SELLER, amount),
+            Outcome::Paid { .. }
+        ));
+    }
+    w.owner_do("setAgent", &NEW_AGENT);
+    assert_eq!(
+        w.config().window_spent,
+        ccd(120),
+        "the window is the guard's"
+    );
+    let p = w.params(SELLER_AGENT, SELLER, Amount::from_micro_ccd(1));
+    assert!(matches!(
+        w.pay_as(NEW_AGENT, &p).unwrap().0,
+        Outcome::Held {
+            reason: HoldReason::DailyCap,
+            ..
+        }
+    ));
+    rejected_with(w.pay_as(AGENT, &p), Error::NotAgent);
+}
+
+#[test]
+fn key_rotation_keeps_paying() {
+    // Its twin, KEY_ROTATION_KEEPS_PAYING: the new key pays while the window
+    // has room, and stops at the same cap.
+    let mut w = World::new();
+    assert!(matches!(
+        w.pay(SELLER_AGENT, SELLER, ccd(50)),
+        Outcome::Paid { .. }
+    ));
+    w.owner_do("setAgent", &NEW_AGENT);
+    for amount in [ccd(50), ccd(20)] {
+        let p = w.params(SELLER_AGENT, SELLER, amount);
+        assert!(matches!(
+            w.pay_as(NEW_AGENT, &p).unwrap().0,
+            Outcome::Paid { .. }
+        ));
+    }
+    let p = w.params(SELLER_AGENT, SELLER, Amount::from_micro_ccd(1));
+    assert!(matches!(
+        w.pay_as(NEW_AGENT, &p).unwrap().0,
+        Outcome::Held {
+            reason: HoldReason::DailyCap,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_new_agent_cancels_what_the_old_key_had_waiting() {
+    let mut w = World::new();
+    let g = w.guard;
+    let a = w.hold(SELLER_AGENT, SELLER, ccd(60));
+    let b = w.hold(SELLER2_AGENT, SELLER2, ccd(70));
+    for who in [AGENT, APPROVER, MALLORY] {
+        rejected_with(
+            w.update(who, g, "setAgent", &NEW_AGENT, Amount::zero()),
+            Error::NotOwner,
+        );
+    }
+    for role in [OWNER, APPROVER] {
+        rejected_with(
+            w.update(OWNER, g, "setAgent", &role, Amount::zero()),
+            Error::InvalidRoles,
+        );
+    }
+    assert_eq!(w.pending_ids(), [a.request_id, b.request_id]);
+    assert_eq!(
+        w.owner_do("setAgent", &NEW_AGENT),
+        [
+            GuardEvent::AgentSet { agent: NEW_AGENT },
+            GuardEvent::Cancelled {
+                request_id: a.request_id,
+                reason: CancelReason::AgentChanged
+            },
+            GuardEvent::Cancelled {
+                request_id: b.request_id,
+                reason: CancelReason::AgentChanged
+            },
+        ]
+    );
+    assert_eq!(w.config().agent, NEW_AGENT);
+    assert_eq!(w.config().pending_count, 0);
+    assert_eq!(w.pending_ids(), Vec::<u64>::new());
+    rejected_with(w.approve_as(APPROVER, &a), Error::NoSuchRequest);
+    assert_eq!(w.guard_balance(), ccd(1_000));
+    // The new key's requests wait as usual, and the same key set again
+    // cancels them too.
+    let p = w.params(SELLER_AGENT, SELLER, ccd(60));
+    let o = w.pay_as(NEW_AGENT, &p).unwrap().0;
+    let c = held(&w, &o);
+    assert_eq!(
+        w.owner_do("setAgent", &NEW_AGENT),
+        [
+            GuardEvent::AgentSet { agent: NEW_AGENT },
+            GuardEvent::Cancelled {
+                request_id: c.request_id,
+                reason: CancelReason::AgentChanged
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_new_agent_that_is_a_registered_payee_cannot_pay_itself() {
+    // SELLER is agent 0's wallet in the registry. As the agent, it is refused
+    // as a payee, held or not.
+    let mut w = World::new();
+    let waiting = w.hold(SELLER_AGENT, SELLER, ccd(60));
+    w.owner_do("setAgent", &SELLER);
+    let p = w.params(SELLER_AGENT, SELLER, ccd(10));
+    assert_eq!(
+        refused(&w.pay_as(SELLER, &p).unwrap().0),
+        RefusalReason::PayToIsAgent
+    );
+    rejected_with(w.approve_as(APPROVER, &waiting), Error::NoSuchRequest);
+}
+
+#[test]
+fn a_new_approver_decides_on_what_is_waiting() {
+    let mut w = World::new();
+    let g = w.guard;
+    let a = w.hold(SELLER_AGENT, SELLER, ccd(60));
+    let b = w.hold(SELLER_AGENT, SELLER, ccd(60));
+    for who in [AGENT, APPROVER, MALLORY] {
+        rejected_with(
+            w.update(who, g, "setApprover", &NEW_APPROVER, Amount::zero()),
+            Error::NotOwner,
+        );
+    }
+    rejected_with(
+        w.update(OWNER, g, "setApprover", &AGENT, Amount::zero()),
+        Error::InvalidRoles,
+    );
+    assert_eq!(
+        w.owner_do("setApprover", &NEW_APPROVER),
+        [GuardEvent::ApproverSet {
+            approver: NEW_APPROVER
+        }]
+    );
+    assert_eq!(w.pending_ids(), [a.request_id, b.request_id]);
+    rejected_with(w.approve_as(APPROVER, &a), Error::NotApprover);
+    rejected_with(
+        w.update(APPROVER, g, "reject", &b.request_id, Amount::zero()),
+        Error::NotOwnerOrApprover,
+    );
+    assert!(matches!(
+        w.approve_as(NEW_APPROVER, &a).unwrap().0,
+        Outcome::Paid { .. }
+    ));
+    w.update(NEW_APPROVER, g, "reject", &b.request_id, Amount::zero())
+        .unwrap();
+    assert_eq!(w.config().pending_count, 0);
+    // The agent can't take the new approver's place either.
+    rejected_with(
+        w.update(OWNER, g, "setAgent", &NEW_APPROVER, Amount::zero()),
+        Error::InvalidRoles,
+    );
+    // The owner may approve, as at init.
+    w.owner_do("setApprover", &OWNER);
+    let c = w.hold(SELLER_AGENT, SELLER, ccd(60));
+    assert!(matches!(
+        w.approve_as(OWNER, &c).unwrap().0,
+        Outcome::Paid { .. }
+    ));
+}
+
+#[test]
+fn a_new_registry_cancels_what_was_waiting_and_is_the_one_asked() {
+    let mut w = World::new();
+    let g = w.guard;
+    let waiting = w.hold(SELLER_AGENT, SELLER, ccd(60));
+    // In the new registry, id 0 is Mallory's agent and lists the same wallet:
+    // the waiting payment would still pass every check there.
+    let other = w.another_registry();
+    assert_eq!(w.register_on(other, MALLORY, Some(SELLER)), SELLER_AGENT);
+    assert_eq!(
+        w.register_on(other, MALLORY, Some(SELLER_NEW_WALLET)),
+        AgentTokenId(1)
+    );
+    for who in [AGENT, APPROVER, MALLORY] {
+        rejected_with(
+            w.update(who, g, "setRegistry", &other, Amount::zero()),
+            Error::NotOwner,
+        );
+    }
+    assert_eq!(
+        w.owner_do("setRegistry", &other),
+        [
+            GuardEvent::RegistrySet { registry: other },
+            GuardEvent::Cancelled {
+                request_id: waiting.request_id,
+                reason: CancelReason::RegistryChanged
+            },
+        ]
+    );
+    assert_eq!(w.config().registry, other);
+    rejected_with(w.approve_as(APPROVER, &waiting), Error::NoSuchRequest);
+    // Id 1 was SELLER2's in the old registry; now it is the new one's.
+    assert_eq!(
+        refused(&w.pay(AgentTokenId(1), SELLER2, ccd(10))),
+        RefusalReason::PayToNotAgentWallet
+    );
+    assert!(matches!(
+        w.pay(AgentTokenId(1), SELLER_NEW_WALLET, ccd(10)),
+        Outcome::Paid { .. }
+    ));
+}
+
+#[test]
+fn a_registry_address_with_no_registry_refuses_every_payment() {
+    let mut w = World::new();
+    let g = w.guard;
+    for nothing_there in [ContractAddress::new(999, 0), g] {
+        w.owner_do("setRegistry", &nothing_there);
+        assert_eq!(
+            refused(&w.pay(SELLER_AGENT, SELLER, ccd(10))),
+            RefusalReason::RegistryUnavailable
+        );
+    }
+}
+
+#[test]
+fn anyone_can_prune_expired_requests_and_only_those() {
+    let mut w = World::new();
+    let soon = w.hold(SELLER_AGENT, SELLER, ccd(60));
+    let p = PayParams {
+        expires_at: Timestamp::from_timestamp_millis(w.now().timestamp_millis() + 2 * HOUR),
+        ..w.params(SELLER_AGENT, SELLER, ccd(70))
+    };
+    let o = w.pay_as(AGENT, &p).unwrap().0;
+    let later = held(&w, &o);
+    assert_eq!(w.prune(MALLORY), (0, vec![]));
+    // Exactly at `soon`'s expiry, as `approve` counts it.
+    w.chain
+        .tick_block_time(Duration::from_millis(HOUR))
+        .unwrap();
+    assert_eq!(
+        w.prune(MALLORY),
+        (
+            1,
+            vec![GuardEvent::Expired {
+                request_id: soon.request_id
+            }]
+        )
+    );
+    assert_eq!(w.pending_ids(), [later.request_id]);
+    assert_eq!(w.config().pending_count, 1);
+    rejected_with(w.approve_as(APPROVER, &soon), Error::NoSuchRequest);
+    assert_eq!(w.prune(AGENT), (0, vec![]));
+    assert!(matches!(
+        w.approve_as(APPROVER, &later).unwrap().0,
+        Outcome::Paid { .. }
+    ));
+    assert_eq!(w.guard_balance(), ccd(930));
+}
+
+#[test]
+fn a_full_queue_makes_room_from_expired_requests() {
+    let mut w = World::new();
+    for _ in 0..MAX_PENDING {
+        w.hold(SELLER_AGENT, SELLER, ccd(60));
+    }
+    assert_eq!(
+        refused(&w.pay(SELLER_AGENT, SELLER, ccd(60))),
+        RefusalReason::TooManyPending,
+        "none has expired yet"
+    );
+    w.chain
+        .tick_block_time(Duration::from_millis(HOUR))
+        .unwrap();
+    let g = w.guard;
+    let call = w
+        .update(
+            AGENT,
+            g,
+            "pay",
+            &w.params(SELLER_AGENT, SELLER, ccd(60)),
+            Amount::zero(),
+        )
+        .unwrap();
+    let ev = events(&call);
+    let expired: Vec<GuardEvent> = (0..u64::from(MAX_PENDING))
+        .map(|request_id| GuardEvent::Expired { request_id })
+        .collect();
+    assert_eq!(ev[..expired.len()], expired[..]);
+    let request_id = u64::from(MAX_PENDING) + 1;
+    assert!(
+        matches!(ev[expired.len()..], [GuardEvent::Held { request_id: id, .. }] if id == request_id),
+        "{ev:?}"
+    );
+    assert_eq!(w.pending_ids(), [request_id]);
+    assert_eq!(w.config().pending_count, 1);
+    println!("pay that prunes 32: {} NRG", call.energy_used.energy);
+    assert!(call.energy_used.energy < 50_000);
+}
+
+#[test]
+fn pending_ids_are_in_numeric_order() {
+    // The map iterates in key-byte order, little-endian, where 256 comes
+    // before 255.
+    let mut w = World::new();
+    for _ in 0..255 {
+        assert_eq!(
+            refused(&w.pay(SELLER_AGENT, SELLER, ccd(101))),
+            RefusalReason::AbovePerPaymentMax
+        );
+    }
+    let ids: Vec<u64> = (0..3)
+        .map(|_| w.hold(SELLER_AGENT, SELLER, ccd(60)).request_id)
+        .collect();
+    assert_eq!(ids, [255, 256, 257]);
+    assert_eq!(w.pending_ids(), ids);
+    // Cancelled in the same order.
+    let cancelled: Vec<u64> = w
+        .owner_do("setAgent", &NEW_AGENT)
+        .into_iter()
+        .filter_map(|e| match e {
+            GuardEvent::Cancelled { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancelled, ids);
 }

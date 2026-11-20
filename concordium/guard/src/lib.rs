@@ -12,7 +12,17 @@
 //! - **Approval bound to the payload.** The approver sends the full payment
 //!   back; it must equal the stored one field by field.
 //! - **A record of everything.** Every request gets an id and one event:
-//!   refused, held, paid, expired or rejected.
+//!   refused, held or paid. A held one later gets one more: paid, refused,
+//!   expired, rejected or cancelled. `init` logs the configuration it
+//!   starts from, and every change the owner makes is an event too, so the
+//!   record can be rebuilt from the events alone.
+//! - **Roles can change; limits don't reset.** A new agent key cancels what
+//!   the old key had waiting, but starts from what was already spent in the
+//!   window. A new registry cancels what was waiting, because agent ids
+//!   belong to the registry that issued them. A new approver decides on what
+//!   is already waiting.
+//! - **Nothing expired blocks the queue.** Anyone can prune held requests
+//!   past their expiry, and a full queue prunes itself before refusing.
 //!
 //! Refusals return `Ok` with an event, so they stay on chain. Calls that are
 //! wrong in themselves (wrong sender, malformed input) reject, and nothing is
@@ -113,6 +123,16 @@ pub enum HoldReason {
     DailyCap,
 }
 
+/// Why a held request was dropped without anyone deciding on it.
+#[derive(Serial, Deserial, SchemaType, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelReason {
+    /// The owner set a new agent: the old key's requests don't outlive it.
+    AgentChanged,
+    /// The owner set a new registry: the request's agent id named an agent
+    /// in the old one.
+    RegistryChanged,
+}
+
 #[derive(Serial, Deserial, SchemaType, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayMode {
     Autonomous,
@@ -182,6 +202,30 @@ pub enum GuardEvent {
         amount: Amount,
     },
     PolicySet {
+        policy: Policy,
+    },
+    PausedSet {
+        paused: bool,
+    },
+    AgentSet {
+        agent: AccountAddress,
+    },
+    ApproverSet {
+        approver: AccountAddress,
+    },
+    RegistrySet {
+        registry: ContractAddress,
+    },
+    Cancelled {
+        request_id: u64,
+        reason: CancelReason,
+    },
+    /// Logged once, by `init`: the configuration the record starts from.
+    Initialized {
+        owner: AccountAddress,
+        agent: AccountAddress,
+        approver: AccountAddress,
+        registry: ContractAddress,
         policy: Policy,
     },
 }
@@ -284,9 +328,15 @@ fn slot_of(now: Timestamp) -> u64 {
 #[init(
     contract = "ccd_spend_guard",
     parameter = "InitParams",
-    error = "Error"
+    error = "Error",
+    event = "GuardEvent",
+    enable_logger
 )]
-fn init(ctx: &InitContext, state_builder: &mut StateBuilder) -> Result<State, Error> {
+fn init(
+    ctx: &InitContext,
+    state_builder: &mut StateBuilder,
+    logger: &mut Logger,
+) -> Result<State, Error> {
     let p: InitParams = ctx.parameter_cursor().get()?;
     if !p.policy.is_valid() {
         return Err(Error::InvalidPolicy);
@@ -294,6 +344,14 @@ fn init(ctx: &InitContext, state_builder: &mut StateBuilder) -> Result<State, Er
     if p.agent == ctx.init_origin() || p.agent == p.approver {
         return Err(Error::InvalidRoles);
     }
+    let initialized = GuardEvent::Initialized {
+        owner: ctx.init_origin(),
+        agent: p.agent,
+        approver: p.approver,
+        registry: p.registry,
+        policy: p.policy,
+    };
+    logger.log(&initialized)?;
     Ok(State {
         owner: ctx.init_origin(),
         agent: p.agent,
@@ -515,6 +573,10 @@ fn pay(
         None
     };
     if let Some(reason) = hold {
+        // A full queue first drops what has expired: it can never be paid.
+        if host.state().pending_count >= MAX_PENDING {
+            sweep_expired(host, logger, now)?;
+        }
         let state = host.state_mut();
         if state.pending_count >= MAX_PENDING {
             return refuse(logger, &payload, RefusalReason::TooManyPending);
@@ -635,6 +697,65 @@ fn remove_pending(host: &mut Host<State>, request_id: u64) {
     }
 }
 
+/// Held request ids in numeric order (the map iterates in key-byte order),
+/// or only those expired at `now`. At most `MAX_PENDING`.
+fn held_ids(state: &State, expired_at: Option<Timestamp>) -> Vec<u64> {
+    let mut ids: Vec<u64> = state
+        .pending
+        .iter()
+        .filter(|(_, e)| expired_at.is_none_or(|now| now >= e.payload.expires_at))
+        .map(|(id, _)| *id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Removes every held request expired at `now`, with an `Expired` event
+/// each, as `approve` would. Returns how many.
+fn sweep_expired(
+    host: &mut Host<State>,
+    logger: &mut Logger,
+    now: Timestamp,
+) -> Result<u32, Error> {
+    let ids = held_ids(host.state(), Some(now));
+    for &request_id in &ids {
+        remove_pending(host, request_id);
+        logger.log(&GuardEvent::Expired { request_id })?;
+    }
+    Ok(ids.len() as u32)
+}
+
+/// Removes every held request, with a `Cancelled` event each.
+fn cancel_all(
+    host: &mut Host<State>,
+    logger: &mut Logger,
+    reason: CancelReason,
+) -> Result<(), Error> {
+    for request_id in held_ids(host.state(), None) {
+        remove_pending(host, request_id);
+        logger.log(&GuardEvent::Cancelled { request_id, reason })?;
+    }
+    Ok(())
+}
+
+/// Anyone. A request past its expiry can never be paid, so removing it moves
+/// no money; it frees its place without waiting for the approver.
+#[receive(
+    contract = "ccd_spend_guard",
+    name = "pruneExpired",
+    return_value = "u32",
+    error = "Error",
+    mutable,
+    enable_logger
+)]
+fn prune_expired(
+    ctx: &ReceiveContext,
+    host: &mut Host<State>,
+    logger: &mut Logger,
+) -> Result<u32, Error> {
+    sweep_expired(host, logger, ctx.metadata().slot_time())
+}
+
 /// Drops a held request without paying.
 #[receive(
     contract = "ccd_spend_guard",
@@ -665,13 +786,20 @@ fn reject(ctx: &ReceiveContext, host: &mut Host<State>, logger: &mut Logger) -> 
     name = "setPaused",
     parameter = "bool",
     error = "Error",
-    mutable
+    mutable,
+    enable_logger
 )]
-fn set_paused(ctx: &ReceiveContext, host: &mut Host<State>) -> Result<(), Error> {
+fn set_paused(
+    ctx: &ReceiveContext,
+    host: &mut Host<State>,
+    logger: &mut Logger,
+) -> Result<(), Error> {
     if ctx.sender() != Address::Account(host.state().owner) {
         return Err(Error::NotOwner);
     }
-    host.state_mut().paused = ctx.parameter_cursor().get()?;
+    let paused: bool = ctx.parameter_cursor().get()?;
+    host.state_mut().paused = paused;
+    logger.log(&GuardEvent::PausedSet { paused })?;
     Ok(())
 }
 
@@ -743,6 +871,89 @@ fn set_policy(
     Ok(())
 }
 
+/// Owner only: a new key for the agent, when the old one is lost or leaked.
+/// What the old key had waiting is cancelled, since it may not have been the
+/// agent asking. The window's spending stays: a new key starts from what was
+/// already paid. The same key again also cancels what is waiting.
+#[receive(
+    contract = "ccd_spend_guard",
+    name = "setAgent",
+    parameter = "AccountAddress",
+    error = "Error",
+    mutable,
+    enable_logger
+)]
+fn set_agent(
+    ctx: &ReceiveContext,
+    host: &mut Host<State>,
+    logger: &mut Logger,
+) -> Result<(), Error> {
+    if ctx.sender() != Address::Account(host.state().owner) {
+        return Err(Error::NotOwner);
+    }
+    let agent: AccountAddress = ctx.parameter_cursor().get()?;
+    if agent == host.state().owner || agent == host.state().approver {
+        return Err(Error::InvalidRoles);
+    }
+    host.state_mut().agent = agent;
+    logger.log(&GuardEvent::AgentSet { agent })?;
+    cancel_all(host, logger, CancelReason::AgentChanged)
+}
+
+/// Owner only. What is waiting stays, for the new approver to decide: an
+/// approval is a transaction from the approver's account, not a signature
+/// kept somewhere, so nothing the old approver did can still execute.
+#[receive(
+    contract = "ccd_spend_guard",
+    name = "setApprover",
+    parameter = "AccountAddress",
+    error = "Error",
+    mutable,
+    enable_logger
+)]
+fn set_approver(
+    ctx: &ReceiveContext,
+    host: &mut Host<State>,
+    logger: &mut Logger,
+) -> Result<(), Error> {
+    if ctx.sender() != Address::Account(host.state().owner) {
+        return Err(Error::NotOwner);
+    }
+    let approver: AccountAddress = ctx.parameter_cursor().get()?;
+    if approver == host.state().agent {
+        return Err(Error::InvalidRoles);
+    }
+    host.state_mut().approver = approver;
+    logger.log(&GuardEvent::ApproverSet { approver })?;
+    Ok(())
+}
+
+/// Owner only. What is waiting is cancelled: its agent id named an agent in
+/// the old registry, and the same id in another registry is another agent,
+/// even if it lists the same wallet. Nothing checks that the address is a
+/// registry; one that isn't refuses every payment (`RegistryUnavailable`).
+#[receive(
+    contract = "ccd_spend_guard",
+    name = "setRegistry",
+    parameter = "ContractAddress",
+    error = "Error",
+    mutable,
+    enable_logger
+)]
+fn set_registry(
+    ctx: &ReceiveContext,
+    host: &mut Host<State>,
+    logger: &mut Logger,
+) -> Result<(), Error> {
+    if ctx.sender() != Address::Account(host.state().owner) {
+        return Err(Error::NotOwner);
+    }
+    let registry: ContractAddress = ctx.parameter_cursor().get()?;
+    host.state_mut().registry = registry;
+    logger.log(&GuardEvent::RegistrySet { registry })?;
+    cancel_all(host, logger, CancelReason::RegistryChanged)
+}
+
 #[derive(Serial, Deserial, SchemaType, Clone, Debug, PartialEq, Eq)]
 pub struct ConfigView {
     pub owner: AccountAddress,
@@ -790,6 +1001,17 @@ fn view(ctx: &ReceiveContext, host: &Host<State>) -> Result<ConfigView, Error> {
 fn view_pending(ctx: &ReceiveContext, host: &Host<State>) -> Result<Option<Pending>, Error> {
     let id: u64 = ctx.parameter_cursor().get()?;
     Ok(host.state().pending.get(&id).map(|e| e.clone()))
+}
+
+/// Every held request's id, in order: what the approver's tool lists.
+#[receive(
+    contract = "ccd_spend_guard",
+    name = "pendingIds",
+    return_value = "Vec<u64>",
+    error = "Error"
+)]
+fn pending_ids(_ctx: &ReceiveContext, host: &Host<State>) -> Result<Vec<u64>, Error> {
+    Ok(held_ids(host.state(), None))
 }
 
 /// The hash `pay` reports for a held payload, for the approver's tool.

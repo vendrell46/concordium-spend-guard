@@ -73,6 +73,31 @@ MUTANTS = [
     ("hash has its domain", G, "let mut bytes = Vec::from(PAYLOAD_DOMAIN);", "let mut bytes = Vec::new();"),
     ("hash binds the guard", G, "    bytes.extend_from_slice(&to_bytes(guard));\n", ""),
     ("hash binds the payload", G, "    bytes.extend_from_slice(&to_bytes(payload));\n", ""),
+    # 20 Nov: roles change, limits stay
+    ("setAgent is the owner's", G, "if ctx.sender() != Address::Account(host.state().owner) {", "if false {", 3),
+    ("setApprover is the owner's", G, "if ctx.sender() != Address::Account(host.state().owner) {", "if false {", 4),
+    ("setRegistry is the owner's", G, "if ctx.sender() != Address::Account(host.state().owner) {", "if false {", 5),
+    ("new agent is not the owner", G, "if agent == host.state().owner || agent == host.state().approver {", "if agent == host.state().approver {"),
+    ("new agent is not the approver", G, "if agent == host.state().owner || agent == host.state().approver {", "if agent == host.state().owner {"),
+    ("new approver is not the agent", G, "if approver == host.state().agent {", "if false {"),
+    ("setAgent sets", G, "host.state_mut().agent = agent;", "let _ = agent;"),
+    ("setApprover sets", G, "host.state_mut().approver = approver;", "let _ = approver;"),
+    ("setRegistry sets", G, "host.state_mut().registry = registry;", "let _ = registry;"),
+    ("setAgent cancels what waits", G, "    cancel_all(host, logger, CancelReason::AgentChanged)\n", "    Ok(())\n"),
+    ("setRegistry cancels what waits", G, "    cancel_all(host, logger, CancelReason::RegistryChanged)\n", "    Ok(())\n"),
+    ("setApprover keeps what waits", G, "    logger.log(&GuardEvent::ApproverSet { approver })?;\n    Ok(())", "    logger.log(&GuardEvent::ApproverSet { approver })?;\n    cancel_all(host, logger, CancelReason::AgentChanged)"),
+    ("cancellations recorded", G, "        logger.log(&GuardEvent::Cancelled { request_id, reason })?;\n", ""),
+    ("pause recorded", G, "    logger.log(&GuardEvent::PausedSet { paused })?;\n", ""),
+    # pruning
+    ("prune at expires_at", G, "expired_at.is_none_or(|now| now >= e.payload.expires_at)", "expired_at.is_none_or(|now| now > e.payload.expires_at)"),
+    ("prune only the expired", G, ".filter(|(_, e)| expired_at.is_none_or(|now| now >= e.payload.expires_at))", ".filter(|_| true)"),
+    ("prune records", G, "        logger.log(&GuardEvent::Expired { request_id })?;\n    }\n    Ok(ids.len() as u32)", "    }\n    Ok(ids.len() as u32)"),
+    ("prune counts", G, "Ok(ids.len() as u32)", "Ok(0)"),
+    ("full queue prunes first", G, "        if host.state().pending_count >= MAX_PENDING {\n            sweep_expired(host, logger, now)?;\n        }\n", ""),
+    ("held ids in numeric order", G, "    ids.sort_unstable();\n", ""),
+    ("init records its configuration", G, "    logger.log(&initialized)?;\n", ""),
+    # the schema
+    ("events in the schema", G, '    event = "GuardEvent",\n', ""),
 ]
 
 

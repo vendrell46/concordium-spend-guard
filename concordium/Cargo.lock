@@ -421,10 +421,14 @@ dependencies = [
 name = "ccd-spend-guard"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cis8004-mock",
+ "concordium-contracts-common",
+ "concordium-smart-contract-engine",
  "concordium-smart-contract-testing",
  "concordium-std",
  "registry-view",
+ "serde_json",
  "sha2",
 ]
 
