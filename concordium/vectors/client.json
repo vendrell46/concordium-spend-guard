@@ -1,0 +1,696 @@
+{
+  "about": "Written by concordium/guard/tests/schema.rs from the guard's types and its schema; regenerate with UPDATE_VECTORS=1. The client's tests encode each `json` with @concordium/web-sdk and the committed schema and expect `hex`, decode each `hex` back to `json`, and recompute each payload hash.",
+  "contract": "ccd_spend_guard",
+  "errors": [
+    {
+      "case": "NotAgent",
+      "entrypoint": "pay",
+      "hex": "02",
+      "json": {
+        "NotAgent": []
+      }
+    },
+    {
+      "case": "ExpiryTooFar",
+      "entrypoint": "pay",
+      "hex": "08",
+      "json": {
+        "ExpiryTooFar": []
+      }
+    },
+    {
+      "case": "Paused",
+      "entrypoint": "pay",
+      "hex": "0d",
+      "json": {
+        "Paused": []
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "case": "agent 5",
+      "entrypoint": "pay",
+      "hex": "080500000000000000222222222222222222222222222222222222222222222222222222222222222260e3160000000000abababababababababababababababababababababababababababababababab804c8deea1010000",
+      "json": {
+        "amount": "1500000",
+        "expires_at": "2026-11-18T12:06:40+00:00",
+        "pay_to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+        "payee_agent": "0500000000000000",
+        "reference": [
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171
+        ]
+      }
+    },
+    {
+      "case": "largest",
+      "entrypoint": "pay",
+      "hex": "08ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fffdb1fd277e60000",
+      "json": {
+        "amount": "18446744073709551615",
+        "expires_at": "9999-12-31T23:59:59.999+00:00",
+        "pay_to": "4tVMTu4hrMTGeAQpAEzueCYqEESJQgkaH9DVJNnzK1mzCNiNFw",
+        "payee_agent": "ffffffffffffffff",
+        "reference": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31
+        ]
+      }
+    },
+    {
+      "case": "agent 256, 1 microCCD, milliseconds",
+      "entrypoint": "pay",
+      "hex": "080001000000000000111111111111111111111111111111111111111111111111111111111111111101000000000000000000000000000000000000000000000000000000000000000000000000000000fb4c8deea1010000",
+      "json": {
+        "amount": "1",
+        "expires_at": "2026-11-18T12:06:40.123+00:00",
+        "pay_to": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+        "payee_agent": "0001000000000000",
+        "reference": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "case": "agent 5",
+      "entrypoint": "approve",
+      "hex": "0201000000000000080500000000000000222222222222222222222222222222222222222222222222222222222222222260e3160000000000abababababababababababababababababababababababababababababababab804c8deea1010000",
+      "json": {
+        "amount": "1500000",
+        "expires_at": "2026-11-18T12:06:40+00:00",
+        "pay_to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+        "payee_agent": "0500000000000000",
+        "reference": [
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171
+        ],
+        "request_id": 258
+      }
+    },
+    {
+      "case": "largest",
+      "entrypoint": "approve",
+      "hex": "ffffffffffffffff08ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fffdb1fd277e60000",
+      "json": {
+        "amount": "18446744073709551615",
+        "expires_at": "9999-12-31T23:59:59.999+00:00",
+        "pay_to": "4tVMTu4hrMTGeAQpAEzueCYqEESJQgkaH9DVJNnzK1mzCNiNFw",
+        "payee_agent": "ffffffffffffffff",
+        "reference": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31
+        ],
+        "request_id": 18446744073709551615
+      }
+    },
+    {
+      "case": "request id above 2^53",
+      "entrypoint": "approve",
+      "hex": "0100000000002000080001000000000000111111111111111111111111111111111111111111111111111111111111111101000000000000000000000000000000000000000000000000000000000000000000000000000000fb4c8deea1010000",
+      "json": {
+        "amount": "1",
+        "expires_at": "2026-11-18T12:06:40.123+00:00",
+        "pay_to": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+        "payee_agent": "0001000000000000",
+        "reference": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "request_id": 9007199254740993
+      }
+    },
+    {
+      "case": "request 258",
+      "entrypoint": "reject",
+      "hex": "0201000000000000",
+      "json": 258
+    },
+    {
+      "case": "request 258",
+      "entrypoint": "viewPending",
+      "hex": "0201000000000000",
+      "json": 258
+    }
+  ],
+  "payload_hashes": [
+    {
+      "case": "agent 5",
+      "guard": {
+        "index": 12900,
+        "subindex": 0
+      },
+      "hash": "9f35088cfa3f4769a49db137e8514d5c6d1a05af4ca4d540d7045dfc7f9b7b31",
+      "payload": {
+        "amount": "1500000",
+        "expires_at": "2026-11-18T12:06:40+00:00",
+        "pay_to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+        "payee_agent": "0500000000000000",
+        "reference": [
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171,
+          171
+        ],
+        "request_id": 258
+      }
+    },
+    {
+      "case": "largest",
+      "guard": {
+        "index": 18446744073709551615,
+        "subindex": 18446744073709551615
+      },
+      "hash": "133cc3452c843f9795ab28bfa3ea3e845bd90f0c96f150f26f58af1edda40220",
+      "payload": {
+        "amount": "18446744073709551615",
+        "expires_at": "9999-12-31T23:59:59.999+00:00",
+        "pay_to": "4tVMTu4hrMTGeAQpAEzueCYqEESJQgkaH9DVJNnzK1mzCNiNFw",
+        "payee_agent": "ffffffffffffffff",
+        "reference": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31
+        ],
+        "request_id": 18446744073709551615
+      }
+    },
+    {
+      "case": "request id above 2^53",
+      "guard": {
+        "index": 1,
+        "subindex": 7
+      },
+      "hash": "e9172268f7c56510cd00d298f9811a05cb505636ee0c92537473c6623794c6a0",
+      "payload": {
+        "amount": "1",
+        "expires_at": "2026-11-18T12:06:40.123+00:00",
+        "pay_to": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+        "payee_agent": "0001000000000000",
+        "reference": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "request_id": 9007199254740993
+      }
+    }
+  ],
+  "return_values": [
+    {
+      "case": "Refused",
+      "entrypoint": "pay",
+      "hex": "00010000000000000006",
+      "json": {
+        "Refused": {
+          "reason": {
+            "PayToNotAgentWallet": []
+          },
+          "request_id": 1
+        }
+      }
+    },
+    {
+      "case": "Held",
+      "entrypoint": "pay",
+      "hex": "01010000000000200000fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0",
+      "json": {
+        "Held": {
+          "payload_hash": [
+            255,
+            254,
+            253,
+            252,
+            251,
+            250,
+            249,
+            248,
+            247,
+            246,
+            245,
+            244,
+            243,
+            242,
+            241,
+            240,
+            239,
+            238,
+            237,
+            236,
+            235,
+            234,
+            233,
+            232,
+            231,
+            230,
+            229,
+            228,
+            227,
+            226,
+            225,
+            224
+          ],
+          "reason": {
+            "AboveThreshold": []
+          },
+          "request_id": 9007199254740993
+        }
+      }
+    },
+    {
+      "case": "Paid",
+      "entrypoint": "pay",
+      "hex": "020300000000000000222222222222222222222222222222222222222222222222222222222222222260e3160000000000",
+      "json": {
+        "Paid": {
+          "amount": "1500000",
+          "request_id": 3,
+          "to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA"
+        }
+      }
+    },
+    {
+      "case": "Expired",
+      "entrypoint": "pay",
+      "hex": "030400000000000000",
+      "json": {
+        "Expired": {
+          "request_id": 4
+        }
+      }
+    },
+    {
+      "case": "Refused",
+      "entrypoint": "approve",
+      "hex": "00010000000000000006",
+      "json": {
+        "Refused": {
+          "reason": {
+            "PayToNotAgentWallet": []
+          },
+          "request_id": 1
+        }
+      }
+    },
+    {
+      "case": "Held",
+      "entrypoint": "approve",
+      "hex": "01010000000000200000fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0",
+      "json": {
+        "Held": {
+          "payload_hash": [
+            255,
+            254,
+            253,
+            252,
+            251,
+            250,
+            249,
+            248,
+            247,
+            246,
+            245,
+            244,
+            243,
+            242,
+            241,
+            240,
+            239,
+            238,
+            237,
+            236,
+            235,
+            234,
+            233,
+            232,
+            231,
+            230,
+            229,
+            228,
+            227,
+            226,
+            225,
+            224
+          ],
+          "reason": {
+            "AboveThreshold": []
+          },
+          "request_id": 9007199254740993
+        }
+      }
+    },
+    {
+      "case": "Paid",
+      "entrypoint": "approve",
+      "hex": "020300000000000000222222222222222222222222222222222222222222222222222222222222222260e3160000000000",
+      "json": {
+        "Paid": {
+          "amount": "1500000",
+          "request_id": 3,
+          "to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA"
+        }
+      }
+    },
+    {
+      "case": "Expired",
+      "entrypoint": "approve",
+      "hex": "030400000000000000",
+      "json": {
+        "Expired": {
+          "request_id": 4
+        }
+      }
+    },
+    {
+      "case": "held, request id above 2^53",
+      "entrypoint": "viewPending",
+      "hex": "010100000000002000080001000000000000111111111111111111111111111111111111111111111111111111111111111101000000000000000000000000000000000000000000000000000000000000000000000000000000fb4c8deea101000001005e56eea1010000",
+      "json": {
+        "Some": [
+          {
+            "held_at": "2026-11-18T11:06:40+00:00",
+            "payload": {
+              "amount": "1",
+              "expires_at": "2026-11-18T12:06:40.123+00:00",
+              "pay_to": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+              "payee_agent": "0001000000000000",
+              "reference": [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              "request_id": 9007199254740993
+            },
+            "reason": {
+              "DailyCap": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "case": "none",
+      "entrypoint": "viewPending",
+      "hex": "00",
+      "json": {
+        "None": []
+      }
+    }
+  ]
+}

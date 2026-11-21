@@ -13,6 +13,7 @@
     "test:near": "node --test test-near/*.test.ts"
   },
   "dependencies": {
+    "@concordium/web-sdk": "12.0.2",
     "near-api-js": "7.4.0"
   },
   "bin": {

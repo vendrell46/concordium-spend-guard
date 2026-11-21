@@ -365,3 +365,209 @@ fn every_error_round_trips_and_none_is_missing() {
         }
     }
 }
+
+const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../vectors/client.json");
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One value's bytes and its JSON, read through the schema type.
+fn vector(case: &str, entrypoint: &str, ty: &Type, bytes: &[u8]) -> serde_json::Value {
+    json!({
+        "case": case,
+        "entrypoint": entrypoint,
+        "json": round_trip(ty, bytes),
+        "hex": hex(bytes),
+    })
+}
+
+/// `vectors/client.json`: what the agent's tools send and read, as the
+/// contract's own types serialize it and as its schema writes it in JSON.
+/// The client's tests (`client/test/ccd-guard.test.ts`) encode each `json`
+/// with `@concordium/web-sdk` and the committed schema and expect `hex`, and
+/// decode each `hex` back to `json`. They also recompute each payload hash.
+#[test]
+fn the_client_vectors_are_current() {
+    use sha2::Digest;
+    let s = schema();
+    let param = |name: &str| s.get_receive_param_schema(CONTRACT, name).unwrap();
+    let rv = |name: &str| s.get_receive_return_value_schema(CONTRACT, name).unwrap();
+    let err = |name: &str| s.get_receive_error_schema(CONTRACT, name).unwrap();
+    let pay_of = |p: &PaymentPayload| PayParams {
+        payee_agent: p.payee_agent,
+        pay_to: p.pay_to,
+        amount: p.amount,
+        reference: p.reference,
+        expires_at: p.expires_at,
+    };
+    let typical = payload();
+    // Every field at its largest, and a reference that isn't one byte
+    // repeated, so a reversed or shifted array shows.
+    let largest = PaymentPayload {
+        request_id: u64::MAX,
+        payee_agent: AgentTokenId(u64::MAX),
+        pay_to: AccountAddress([0xff; 32]),
+        amount: Amount::from_micro_ccd(u64::MAX),
+        reference: core::array::from_fn(|i| i as u8),
+        expires_at: Timestamp::from_timestamp_millis(253_402_300_799_999),
+    };
+    // A request id past 2^53, where a JSON number read as a float changes;
+    // milliseconds in the expiry; agent 256, where byte order shows.
+    let above_2_53 = PaymentPayload {
+        request_id: (1 << 53) + 1,
+        payee_agent: AgentTokenId(256),
+        pay_to: ALICE,
+        amount: Amount::from_micro_ccd(1),
+        reference: [0; 32],
+        expires_at: Timestamp::from_timestamp_millis(1_795_003_600_123),
+    };
+    let parameters = vec![
+        vector(
+            "agent 5",
+            "pay",
+            &param("pay"),
+            &to_bytes(&pay_of(&typical)),
+        ),
+        vector(
+            "largest",
+            "pay",
+            &param("pay"),
+            &to_bytes(&pay_of(&largest)),
+        ),
+        vector(
+            "agent 256, 1 microCCD, milliseconds",
+            "pay",
+            &param("pay"),
+            &to_bytes(&pay_of(&above_2_53)),
+        ),
+        vector("agent 5", "approve", &param("approve"), &to_bytes(&typical)),
+        vector("largest", "approve", &param("approve"), &to_bytes(&largest)),
+        vector(
+            "request id above 2^53",
+            "approve",
+            &param("approve"),
+            &to_bytes(&above_2_53),
+        ),
+        vector(
+            "request 258",
+            "reject",
+            &param("reject"),
+            &to_bytes(&258u64),
+        ),
+        vector(
+            "request 258",
+            "viewPending",
+            &param("viewPending"),
+            &to_bytes(&258u64),
+        ),
+    ];
+    let outcomes = [
+        (
+            "Refused",
+            Outcome::Refused {
+                request_id: 1,
+                reason: RefusalReason::PayToNotAgentWallet,
+            },
+        ),
+        (
+            "Held",
+            Outcome::Held {
+                request_id: (1 << 53) + 1,
+                reason: HoldReason::AboveThreshold,
+                payload_hash: core::array::from_fn(|i| 255 - i as u8),
+            },
+        ),
+        (
+            "Paid",
+            Outcome::Paid {
+                request_id: 3,
+                to: BOB,
+                amount: Amount::from_micro_ccd(1_500_000),
+            },
+        ),
+        ("Expired", Outcome::Expired { request_id: 4 }),
+    ];
+    let mut return_values = Vec::new();
+    for name in ["pay", "approve"] {
+        for (case, o) in &outcomes {
+            return_values.push(vector(case, name, &rv(name), &to_bytes(o)));
+        }
+    }
+    let pending = Pending {
+        payload: above_2_53.clone(),
+        reason: HoldReason::DailyCap,
+        held_at: Timestamp::from_timestamp_millis(1_795_000_000_000),
+    };
+    return_values.push(vector(
+        "held, request id above 2^53",
+        "viewPending",
+        &rv("viewPending"),
+        &to_bytes(&Some(pending)),
+    ));
+    return_values.push(vector(
+        "none",
+        "viewPending",
+        &rv("viewPending"),
+        &to_bytes(&None::<Pending>),
+    ));
+    let errors: Vec<_> = [
+        ("NotAgent", Error::NotAgent),
+        ("ExpiryTooFar", Error::ExpiryTooFar),
+        ("Paused", Error::Paused),
+    ]
+    .iter()
+    .map(|(case, e)| vector(case, "pay", &err("pay"), &to_bytes(e)))
+    .collect();
+    // sha256(PAYLOAD_DOMAIN ‖ guard address ‖ payload): guard.rs checks the
+    // contract's `payloadHash` against the same formula.
+    let hashes: Vec<_> = [
+        ("agent 5", ContractAddress::new(12900, 0), &typical),
+        (
+            "largest",
+            ContractAddress::new(u64::MAX, u64::MAX),
+            &largest,
+        ),
+        (
+            "request id above 2^53",
+            ContractAddress::new(1, 7),
+            &above_2_53,
+        ),
+    ]
+    .iter()
+    .map(|(case, guard, p)| {
+        let mut bytes = ccd_spend_guard::PAYLOAD_DOMAIN.to_vec();
+        bytes.extend(to_bytes(guard));
+        bytes.extend(to_bytes(*p));
+        json!({
+            "case": case,
+            "guard": {"index": guard.index, "subindex": guard.subindex},
+            "payload": round_trip(&param("approve"), &to_bytes(*p)),
+            "hash": hex(&sha2::Sha256::digest(&bytes)),
+        })
+    })
+    .collect();
+    let built = serde_json::to_string_pretty(&json!({
+        "about": "Written by concordium/guard/tests/schema.rs from the guard's types \
+                  and its schema; regenerate with UPDATE_VECTORS=1. The client's tests \
+                  encode each `json` with @concordium/web-sdk and the committed schema \
+                  and expect `hex`, decode each `hex` back to `json`, and recompute \
+                  each payload hash.",
+        "contract": CONTRACT,
+        "parameters": parameters,
+        "return_values": return_values,
+        "errors": errors,
+        "payload_hashes": hashes,
+    }))
+    .unwrap()
+        + "\n";
+    if std::env::var_os("UPDATE_VECTORS").is_some() {
+        std::fs::write(VECTORS, &built).unwrap();
+    }
+    let committed = std::fs::read_to_string(VECTORS).unwrap_or_default();
+    assert!(
+        committed == built,
+        "the client vectors changed: run `tools/clean env UPDATE_VECTORS=1 \
+         scripts/ccd-test.sh --offline --locked` and commit vectors/client.json"
+    );
+}

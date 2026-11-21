@@ -58,9 +58,20 @@ struct World {
     mock_mod: ModuleReference,
 }
 
+/// Deploys a module. The guard is the plain build, or, when
+/// `CARGO_CONCORDIUM_TEST_MODULE_OUTPUT_PATH` names a module (as
+/// `cargo concordium test --out` and `scripts/ccd-deployable.sh` set it),
+/// that module: the one cargo-concordium builds for deploying, with wasm-opt
+/// run and the schema embedded. The mock registry is never deployed, so it
+/// stays the plain build.
 fn deploy(chain: &mut Chain, file: &str) -> ModuleReference {
-    let module = module_load_v1_raw(format!("{WASM_DIR}/{file}"))
-        .unwrap_or_else(|e| panic!("{file}: build it first with scripts/ccd-test.sh ({e})"));
+    let module = match std::env::var_os(CONTRACT_MODULE_OUTPUT_PATH_ENV_VAR) {
+        Some(path) if file == "ccd_spend_guard.wasm" => {
+            module_load_v1(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"))
+        }
+        _ => module_load_v1_raw(format!("{WASM_DIR}/{file}"))
+            .unwrap_or_else(|e| panic!("{file}: build it first with scripts/ccd-test.sh ({e})")),
+    };
     chain
         .module_deploy_v1(Signer::with_one_key(), OWNER, module)
         .expect("module deploys (passes the chain's validation)")
@@ -1110,6 +1121,80 @@ fn the_agent_cannot_pay_itself_through_a_registered_agent() {
         RefusalReason::PayToIsAgent
     );
     assert_eq!(w.guard_balance(), ccd(1_000));
+}
+
+// ---------- found by the self-review (21 Nov): account aliases ----------
+//
+// Every Concordium account has 2^24 addresses that share their first 29
+// bytes and differ in the last 3, and the chain treats each as the account.
+// So "not the agent" and "not the owner" must hold for every alias.
+
+/// Another address of `acc`'s account.
+fn alias(acc: AccountAddress, n: u32) -> AccountAddress {
+    let a = acc.get_alias(n).expect("n below 2^24");
+    assert!(a != acc && a.is_alias(&acc));
+    a
+}
+
+#[test]
+fn the_agent_cannot_pay_itself_at_an_alias() {
+    let mut w = World::new();
+    for n in [1, 0x01_0000, (1 << 24) - 1] {
+        let at = alias(AGENT, n);
+        // Anyone can list an agent whose wallet is the agent's alias.
+        let own = w.register(MALLORY, Some(at));
+        assert_eq!(
+            refused(&w.pay(own, at, ccd(10))),
+            RefusalReason::PayToIsAgent
+        );
+        assert_eq!(
+            refused(&w.pay(own, at, ccd(60))),
+            RefusalReason::PayToIsAgent
+        );
+    }
+    assert_eq!(w.guard_balance(), ccd(1_000));
+}
+
+#[test]
+fn an_address_one_byte_off_inside_the_first_29_is_another_account() {
+    // The twin: the alias rule must not refuse a real payee whose address
+    // happens to share most of the agent's bytes.
+    let mut w = World::new();
+    let mut near = AGENT.0;
+    near[28] ^= 1;
+    let near = AccountAddress(near);
+    assert!(!near.is_alias(&AGENT));
+    w.chain.create_account(Account::new(near, Amount::zero()));
+    let id = w.register(MALLORY, Some(near));
+    assert!(matches!(
+        w.pay(id, near, ccd(10)),
+        Outcome::Paid { to, .. } if to == near
+    ));
+}
+
+#[test]
+fn roles_stay_apart_at_every_alias() {
+    let mut w = World::new();
+    let reg = w.registry;
+    for (agent, approver) in [(alias(OWNER, 1), APPROVER), (alias(APPROVER, 1), APPROVER)] {
+        let err = w
+            .try_new_guard(OWNER, agent, approver, reg, policy())
+            .expect_err("refused");
+        assert_eq!(init_code(&err), Some(code(Error::InvalidRoles)));
+    }
+    let g = w.guard;
+    for role in [alias(OWNER, 2), alias(APPROVER, 2)] {
+        rejected_with(
+            w.update(OWNER, g, "setAgent", &role, Amount::zero()),
+            Error::InvalidRoles,
+        );
+    }
+    rejected_with(
+        w.update(OWNER, g, "setApprover", &alias(AGENT, 3), Amount::zero()),
+        Error::InvalidRoles,
+    );
+    assert_eq!(w.config().agent, AGENT);
+    assert_eq!(w.config().approver, APPROVER);
 }
 
 #[test]

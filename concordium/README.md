@@ -16,14 +16,14 @@ The agent calls one entrypoint, `pay`, with the payee's agent id in the registry
 
 1. **Wrong caller or malformed input rejects**, and nothing is recorded: not the agent, a zero amount, an expiry in the past or more than 7 days ahead.
 2. **Every other request gets an id and exactly one event**: `Refused`, `Held` or `Paid`. Refusals return `Ok`, so they stay on chain. A held request later gets one more: `Paid`, `Refused`, `Expired`, `Rejected` or `Cancelled`.
-3. **The owner's rules:** paused; above `per_payment_max`; paying the agent's own account.
+3. **The owner's rules:** paused; above `per_payment_max`; paying the agent's own account, at any of its aliases (below).
 4. **The registry.** The guard calls `agentOf` on the registry the policy names, read-only, and pays only an `Active` agent, at exactly its `agent_wallet`. It refuses an unknown agent, a revoked one (CIS-8004's `revoke` leaves the wallet set, so the status is what counts), one with no wallet (a transfer clears it), and a `pay_to` that is any other address.
 5. **Above `approval_above`, or past `daily_max` in the rolling window, the payment waits for the approver.** The window is 24 one-hour slots, so it covers between 23 and 24 hours. Only the agent's own payments count against `daily_max`.
 6. **Otherwise it pays**, if the guard holds enough.
 
 `approve` takes the full payload back and pays only if it equals the stored one, field by field. It asks the registry again first: a revocation, a cleared wallet or a new wallet while the payment waited refuses it and removes the entry. A lowered `per_payment_max` does too. A registry that doesn't answer leaves the entry waiting. `Held` events carry `sha256("concordium-spend-guard/payload/v1" ‖ guard address ‖ payload)` for the approver's tool, and `payloadHash` recomputes it.
 
-The owner can `setPaused`, `setPolicy` and `withdraw`. The owner or the approver can `reject` a held request. The agent can't be the owner or the approver. `init` logs `Initialized` with the whole configuration, and every owner call logs an event (`PausedSet`, `PolicySet`, `Withdrawn`, and the three below), so the record can be rebuilt from the events alone and shows every change of rules next to the payments it affected.
+The owner can `setPaused`, `setPolicy` and `withdraw`. The owner or the approver can `reject` a held request. The agent can't be the owner or the approver, at any alias. `init` logs `Initialized` with the whole configuration, and every owner call logs an event (`PausedSet`, `PolicySet`, `Withdrawn`, and the three below), so the record can be rebuilt from the events alone and shows every change of rules next to the payments it affected.
 
 ### Changing the agent, the approver or the registry
 
@@ -36,6 +36,10 @@ The owner can `setPaused`, `setPolicy` and `withdraw`. The owner or the approver
 Setting the same value again does the same. The new agent still can't be the owner or the approver, and the new approver can't be the agent. Because `setRegistry` cancels what is waiting, every `payee_agent` in the record names an agent in the registry that was set at that point of the record.
 
 **Replacing a leaked approver key:** `setPaused(true)` first, then `setApprover`, then `setPaused(false)`. While paused, approvals wait (`Paused`), so the old key can't approve anything in between (it can still `reject`, which moves no money). A leaked agent key needs only `setAgent`: the old key's next `pay` is rejected (`NotAgent`).
+
+### Account aliases
+
+Every Concordium account has 2^24 addresses: they share the first 29 bytes, differ in the last 3, and the chain treats each one as the account. So the guard compares roles with `is_alias`, not `==`, wherever it refuses a match: a `pay_to` that is an alias of the agent (`PayToIsAgent`), and an agent that is an alias of the owner or the approver (`InvalidRoles`, at `init`, `setAgent` and `setApprover`). Until 21 Nov these were exact comparisons, so an agent could list an alias of its own account as a payee's wallet in the registry and pay itself (`the_agent_cannot_pay_itself_at_an_alias`). Where the guard requires a match (the caller is the agent, the approver or the owner; `pay_to` is the registry's wallet), it stays exact: another alias is refused, which only fails closed. The approver and the owner send from the exact address the guard holds.
 
 ### Expired requests don't block the queue
 
@@ -76,7 +80,15 @@ Wallets, CCDExplorer and `@concordium/web-sdk` read parameters, return values, e
 
 `payee_agent` is the registry's 8-byte token id as hex, little-endian (agent 5 here); `amount` is in microCCD, as a string; `reference` is 32 numbers (shortened here), not hex; `expires_at` ends in `+00:00`, not `Z`.
 
-On 20 Nov, `cargo concordium build` (cargo-concordium 5.0.0, installed into a sandbox with its own HOME and CARGO_HOME and no keys) built the same schema, byte for byte, from a copy of this folder. Its module, with wasm-opt and the schema embedded, is 65,632 bytes; the plain build the tests use is 93,716.
+On 20 Nov, `cargo concordium build` (cargo-concordium 5.0.0, installed into a sandbox with its own HOME and CARGO_HOME and no keys) built the same schema, byte for byte, from a copy of this folder. Since 21 Nov, `guard/tests/deployable.rs` checks that the module it builds for deploying embeds exactly the committed schema.
+
+### The client's vectors
+
+[`vectors/client.json`](vectors/client.json) is written by `guard/tests/schema.rs` from the guard's own types: each `pay`, `approve`, `reject` and `viewPending` parameter, each `pay` and `approve` outcome, `viewPending`'s answer, three errors, and three payload hashes, as bytes and as the schema's JSON. The cases include every field at its largest, a request id past 2^53 and an expiry with milliseconds. The client's [`ccd-guard.test.ts`](../client/test/ccd-guard.test.ts) encodes each one with `@concordium/web-sdk` and the committed schema, decodes each answer, and recomputes each hash (after a change: `tools/clean env UPDATE_VECTORS=1 scripts/ccd-test.sh --offline --locked`). What the SDK does that the client has to allow for:
+
+- It reads every number in an answer as a `bigint`, and builds objects with no prototype. The client keeps request ids as bigints end to end: read as a plain JSON number, 2^53 + 1 becomes 2^53, another request (a test shows it).
+- It ignores bytes after an answer (12.0.2): `Paid` with an extra byte decodes as `Paid`. The client checks each outcome's size, so an answer is read exactly, as the guard reads the registry's.
+- Its `AccountAddress.toBase58` returns the string it was given; the address check is its `fromBase58` (50 characters, base58check, version 1).
 
 ## Running the tests
 
@@ -85,14 +97,15 @@ cd concordium && ../tools/clean cargo +stable fetch && cd ..
 tools/clean scripts/ccd-test.sh --offline --locked
 ```
 
+**On the module we deploy.** `scripts/ccd-deployable.sh` runs the above, then builds the guard with cargo-concordium 5 (wasm-opt run, the schema embedded) into `target/deployable/ccd_spend_guard.wasm.v1` and runs the guard's whole suite again on that module, with [`guard/tests/deployable.rs`](guard/tests/deployable.rs): the embedded schema is the committed one, and the module under test isn't the plain build. The suite loads the module named by `CARGO_CONCORDIUM_TEST_MODULE_OUTPUT_PATH`, the variable `cargo concordium test --out` sets, so `cargo concordium test` runs it the same way. cargo-concordium is third-party, so install it into a directory of its own and run the script without keys in the environment (we run it on a copy of the repository with its own HOME and CARGO_HOME). CI does both.
+
 `scripts/ccd-test.sh` builds both contracts for `wasm32v1-none` (what cargo-concordium 5 uses; `rust-toolchain.toml` adds the target) and runs the tests. The guard's tests deploy both modules on `concordium-smart-contract-testing`'s chain, which validates them as the real chain does. Each `registry_*` test is the [agent-money-corpus](https://github.com/vendrell46/agent-money-corpus) case of the same name. One test runs the real testnet answers through the guard.
 
-`python3 -I tools/mutate_ccd.py . tools/clean <backup dir>` weakens one check at a time, rebuilds the wasm and expects a test to fail (see [tools/README.md](../tools/README.md)). On 20 Nov: `74 mutants; survived: none`.
+`python3 -I tools/mutate_ccd.py . tools/clean <backup dir>` weakens one check at a time, rebuilds the wasm and expects a test to fail (see [tools/README.md](../tools/README.md)). On 21 Nov: `80 mutants; survived: none` (six of them put `==` back where the guard compares aliases).
 
-**Cost.** On the test chain, which uses the chain's energy model, a `pay` that pays uses 1,793 NRG including the registry call, a held one 1,739, an `approve` that pays 1,836, and a refusal 1,422 (`a_payment_costs_little_energy`). A `pay` that first prunes 32 expired requests and then holds its own uses 2,542 (`a_full_queue_makes_room_from_expired_requests`). The registry's own `agentOf` used 597 to 646 NRG when called from an account on testnet.
+**Cost.** On the test chain, which uses the chain's energy model, with the module we deploy (65,339 bytes on 21 Nov), a `pay` that pays uses 1,785 NRG including the registry call, a held one 1,731, an `approve` that pays 1,828, and a refusal 1,414 (`a_payment_costs_little_energy`). A `pay` that first prunes 32 expired requests and then holds its own uses 2,534 (`a_full_queue_makes_room_from_expired_requests`). The plain build (94,482 bytes) costs 11 NRG more on each. The registry's own `agentOf` used 597 to 646 NRG when called from an account on testnet.
 
 ## Not done yet
 
-- Running the tests against cargo-concordium's optimised module too, before deploying it.
 - The testnet deploy, which needs Carlos's testnet account.
-- The `pay` MCP tool on `@concordium/web-sdk`, the x402 flow and our facilitator's check of a guard payment.
+- The `pay` MCP tool on `@concordium/web-sdk` (its parameters and answers are done: [`client/src/ccd-guard.ts`](../client/src/ccd-guard.ts)), the x402 flow and our facilitator's check of a guard payment.

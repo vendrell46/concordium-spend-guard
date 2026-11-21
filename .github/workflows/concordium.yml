@@ -6,15 +6,25 @@ on:
     paths:
       - "concordium/**"
       - "scripts/ccd-test.sh"
+      - "scripts/ccd-deployable.sh"
       - "tools/mutate_ccd.py"
       - "rust-toolchain.toml"
+      - "client/src/ccd-*.ts"
+      - "client/test/ccd-*.test.ts"
+      - "client/package.json"
+      - "client/package-lock.json"
       - ".github/workflows/concordium.yml"
   pull_request:
     paths:
       - "concordium/**"
       - "scripts/ccd-test.sh"
+      - "scripts/ccd-deployable.sh"
       - "tools/mutate_ccd.py"
       - "rust-toolchain.toml"
+      - "client/src/ccd-*.ts"
+      - "client/test/ccd-*.test.ts"
+      - "client/package.json"
+      - "client/package-lock.json"
       - ".github/workflows/concordium.yml"
 
 permissions:
@@ -22,7 +32,7 @@ permissions:
 
 jobs:
   test:
-    # No secrets and no network beyond crates: the tests run on
+    # No secrets and no network beyond crates and npm: the tests run on
     # concordium-smart-contract-testing's local chain.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -43,8 +53,30 @@ jobs:
       - name: Format
         working-directory: concordium
         run: cargo fmt --all --check
-      - name: Contracts (wasm32v1-none) and tests
-        run: scripts/ccd-test.sh --locked
+      # What we deploy is what we test: cargo-concordium builds the module
+      # (wasm-opt, the schema embedded) and the guard's suite runs on it.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo-concordium
+          key: cargo-concordium-5.0.0-${{ runner.os }}
+      - name: cargo-concordium 5.0.0
+        run: |
+          if [ ! -x "$HOME/.cargo-concordium/bin/cargo-concordium" ]; then
+            cargo install --locked cargo-concordium --version 5.0.0 --root "$HOME/.cargo-concordium"
+          fi
+          echo "$HOME/.cargo-concordium/bin" >> "$GITHUB_PATH"
+      - name: Contracts (wasm32v1-none), tests, and the suite on the deployable module
+        run: scripts/ccd-deployable.sh --locked
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.22.3
+      # The client reads the committed schema and vectors/client.json, which
+      # change with the contract: it runs here as well as in ci.yml.
+      - name: The client against the guard's schema
+        working-directory: client
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test test/ccd-*.test.ts
       - name: Clippy
         working-directory: concordium
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

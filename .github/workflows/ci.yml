@@ -7,12 +7,14 @@ on:
     paths-ignore:
       - "concordium/**"
       - "scripts/ccd-test.sh"
+      - "scripts/ccd-deployable.sh"
       - "tools/mutate_ccd.py"
       - ".github/workflows/concordium.yml"
   pull_request:
     paths-ignore:
       - "concordium/**"
       - "scripts/ccd-test.sh"
+      - "scripts/ccd-deployable.sh"
       - "tools/mutate_ccd.py"
       - ".github/workflows/concordium.yml"
 
@@ -48,7 +50,10 @@ jobs:
         run: cargo test --workspace --exclude sandbox-tests --locked
       - name: Client tests
         working-directory: client
-        run: npm test
+        # ccd-guard.test.ts imports @concordium/web-sdk.
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Sandbox tests
         run: scripts/test-sandbox.sh --locked
       - name: Client against the contracts

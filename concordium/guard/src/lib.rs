@@ -99,8 +99,8 @@ pub struct PaymentPayload {
 pub enum RefusalReason {
     Paused,
     AbovePerPaymentMax,
-    /// The agent's own account as the payee: CCD would leave the guard's
-    /// caps.
+    /// The agent's own account as the payee, at any of its aliases: CCD
+    /// would leave the guard's caps.
     PayToIsAgent,
     PayeeNotRegistered,
     PayeeRevoked,
@@ -341,7 +341,9 @@ fn init(
     if !p.policy.is_valid() {
         return Err(Error::InvalidPolicy);
     }
-    if p.agent == ctx.init_origin() || p.agent == p.approver {
+    // Aliases too: every Concordium account has 2^24 addresses that differ
+    // only in their last 3 bytes, and any of them sends as the account.
+    if p.agent.is_alias(&ctx.init_origin()) || p.agent.is_alias(&p.approver) {
         return Err(Error::InvalidRoles);
     }
     let initialized = GuardEvent::Initialized {
@@ -419,7 +421,7 @@ fn ask_registry(
 fn policy_refusal(state: &State, payload: &PaymentPayload) -> Option<RefusalReason> {
     if payload.amount > state.policy.per_payment_max {
         Some(RefusalReason::AbovePerPaymentMax)
-    } else if payload.pay_to == state.agent {
+    } else if payload.pay_to.is_alias(&state.agent) {
         Some(RefusalReason::PayToIsAgent)
     } else {
         None
@@ -892,7 +894,7 @@ fn set_agent(
         return Err(Error::NotOwner);
     }
     let agent: AccountAddress = ctx.parameter_cursor().get()?;
-    if agent == host.state().owner || agent == host.state().approver {
+    if agent.is_alias(&host.state().owner) || agent.is_alias(&host.state().approver) {
         return Err(Error::InvalidRoles);
     }
     host.state_mut().agent = agent;
@@ -920,7 +922,7 @@ fn set_approver(
         return Err(Error::NotOwner);
     }
     let approver: AccountAddress = ctx.parameter_cursor().get()?;
-    if approver == host.state().agent {
+    if approver.is_alias(&host.state().agent) {
         return Err(Error::InvalidRoles);
     }
     host.state_mut().approver = approver;
