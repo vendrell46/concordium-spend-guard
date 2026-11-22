@@ -1,5 +1,5 @@
 {
-  "about": "Written by concordium/guard/tests/schema.rs from the guard's types and its schema; regenerate with UPDATE_VECTORS=1. The client's tests encode each `json` with @concordium/web-sdk and the committed schema and expect `hex`, decode each `hex` back to `json`, and recompute each payload hash.",
+  "about": "Written by concordium/guard/tests/schema.rs from the guard's types and its schema; regenerate with UPDATE_VECTORS=1. The client's tests encode each `json` with @concordium/web-sdk and the committed schema and expect `hex`, decode each `hex` back to `json` (events through the schema's event type), and recompute each payload hash.",
   "contract": "ccd_spend_guard",
   "errors": [
     {
@@ -24,6 +24,199 @@
       "hex": "0d",
       "json": {
         "Paused": []
+      }
+    }
+  ],
+  "events": [
+    {
+      "case": "Refused",
+      "entrypoint": "event",
+      "hex": "000100000000000000080500000000000000222222222222222222222222222222222222222222222222222222222222222260e316000000000004",
+      "json": {
+        "Refused": {
+          "amount": "1500000",
+          "pay_to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+          "payee_agent": "0500000000000000",
+          "reason": {
+            "PayeeRevoked": []
+          },
+          "request_id": 1
+        }
+      }
+    },
+    {
+      "case": "Held, request id above 2^53",
+      "entrypoint": "event",
+      "hex": "0101000000000020000800010000000000001111111111111111111111111111111111111111111111111111111111111111010000000000000000e9172268f7c56510cd00d298f9811a05cb505636ee0c92537473c6623794c6a0",
+      "json": {
+        "Held": {
+          "amount": "1",
+          "pay_to": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+          "payee_agent": "0001000000000000",
+          "payload_hash": [
+            233,
+            23,
+            34,
+            104,
+            247,
+            197,
+            101,
+            16,
+            205,
+            0,
+            210,
+            152,
+            249,
+            129,
+            26,
+            5,
+            203,
+            80,
+            86,
+            54,
+            238,
+            12,
+            146,
+            83,
+            116,
+            115,
+            198,
+            98,
+            55,
+            148,
+            198,
+            160
+          ],
+          "reason": {
+            "AboveThreshold": []
+          },
+          "request_id": 9007199254740993
+        }
+      }
+    },
+    {
+      "case": "Paid",
+      "entrypoint": "event",
+      "hex": "020201000000000000080500000000000000222222222222222222222222222222222222222222222222222222222222222260e3160000000000abababababababababababababababababababababababababababababababab00",
+      "json": {
+        "Paid": {
+          "amount": "1500000",
+          "mode": {
+            "Autonomous": []
+          },
+          "pay_to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+          "payee_agent": "0500000000000000",
+          "reference": [
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171
+          ],
+          "request_id": 258
+        }
+      }
+    },
+    {
+      "case": "Paid, approved",
+      "entrypoint": "event",
+      "hex": "020201000000000000080500000000000000222222222222222222222222222222222222222222222222222222222222222260e3160000000000abababababababababababababababababababababababababababababababab01",
+      "json": {
+        "Paid": {
+          "amount": "1500000",
+          "mode": {
+            "Approved": []
+          },
+          "pay_to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+          "payee_agent": "0500000000000000",
+          "reference": [
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171,
+            171
+          ],
+          "request_id": 258
+        }
+      }
+    },
+    {
+      "case": "Expired",
+      "entrypoint": "event",
+      "hex": "030400000000000000",
+      "json": {
+        "Expired": {
+          "request_id": 4
+        }
+      }
+    },
+    {
+      "case": "Deposited",
+      "entrypoint": "event",
+      "hex": "0500111111111111111111111111111111111111111111111111111111111111111140420f0000000000",
+      "json": {
+        "Deposited": {
+          "amount": "1000000",
+          "from": {
+            "Account": [
+              "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE"
+            ]
+          }
+        }
       }
     }
   ],
@@ -463,6 +656,80 @@
       }
     }
   ],
+  "reject_codes": [
+    {
+      "code": -1,
+      "error": "ParseParams"
+    },
+    {
+      "code": -2,
+      "error": "LogFailed"
+    },
+    {
+      "code": -3,
+      "error": "NotAgent"
+    },
+    {
+      "code": -4,
+      "error": "NotApprover"
+    },
+    {
+      "code": -5,
+      "error": "NotOwner"
+    },
+    {
+      "code": -6,
+      "error": "NotOwnerOrApprover"
+    },
+    {
+      "code": -7,
+      "error": "ZeroAmount"
+    },
+    {
+      "code": -8,
+      "error": "AlreadyExpired"
+    },
+    {
+      "code": -9,
+      "error": "ExpiryTooFar"
+    },
+    {
+      "code": -10,
+      "error": "InvalidPolicy"
+    },
+    {
+      "code": -11,
+      "error": "InvalidRoles"
+    },
+    {
+      "code": -12,
+      "error": "NoSuchRequest"
+    },
+    {
+      "code": -13,
+      "error": "PayloadMismatch"
+    },
+    {
+      "code": -14,
+      "error": "Paused"
+    },
+    {
+      "code": -15,
+      "error": "CannotAfford"
+    },
+    {
+      "code": -16,
+      "error": "RegistryUnavailable"
+    },
+    {
+      "code": -17,
+      "error": "TransferFailed"
+    },
+    {
+      "code": -18,
+      "error": "Overflow"
+    }
+  ],
   "return_values": [
     {
       "case": "Refused",
@@ -690,6 +957,52 @@
       "hex": "00",
       "json": {
         "None": []
+      }
+    },
+    {
+      "case": "typical",
+      "entrypoint": "view",
+      "hex": "1111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222233333333333333333333333333333333333333333333333333333333333333330232000000000000000000000000000000e1f50500000000000e27070000000080f0fa02000000000003010000000000000200000060e3160000000000",
+      "json": {
+        "agent": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+        "approver": "3LJ1gLe2K1fxnVr66YbkBijJLYGBSp3wmV8VadGzb1TzcXNtAV",
+        "next_request_id": 259,
+        "owner": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+        "paused": false,
+        "pending_count": 2,
+        "policy": {
+          "approval_above": "50000000",
+          "daily_max": "120000000",
+          "per_payment_max": "100000000"
+        },
+        "registry": {
+          "index": 12802,
+          "subindex": 0
+        },
+        "window_spent": "1500000"
+      }
+    },
+    {
+      "case": "paused, largest",
+      "entrypoint": "view",
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ffefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01ffffffffffffffffffffffffffffffffffffffff",
+      "json": {
+        "agent": "2wkH4kHMn2WPndf8CxmsoFkX93ouZMJUwTBFSZpDCeNeGWa7dj",
+        "approver": "4t3i84HfPByUDBeJPJVo4EgqvvKzkKBPs7cD6WpqDQX7dCsbW6",
+        "next_request_id": 18446744073709551615,
+        "owner": "4tVMTu4hrMTGeAQpAEzueCYqEESJQgkaH9DVJNnzK1mzCNiNFw",
+        "paused": true,
+        "pending_count": 4294967295,
+        "policy": {
+          "approval_above": "18446744073709551615",
+          "daily_max": "18446744073709551615",
+          "per_payment_max": "18446744073709551615"
+        },
+        "registry": {
+          "index": 18446744073709551615,
+          "subindex": 18446744073709551615
+        },
+        "window_spent": "18446744073709551615"
       }
     }
   ]

@@ -1,0 +1,630 @@
+// The `pay` tool on Concordium: one request to the guard, and what came of
+// it, in the statuses near-spend-guard's tool uses (paid, refused, pending;
+// rejected when the guard refused to run, unknown when nothing says).
+// Only the guard's `pay` is reachable from here: `CcdSender` has no other
+// method, and the guard decides.
+
+import { formatAmount, parseAmount } from "./amount.ts";
+import {
+  type PayJson,
+  type PayRequest,
+  type PaymentPayloadJson,
+  CONTRACT,
+  MAX_EXPIRY_MS,
+  accountJson,
+  decodeReturnValue,
+  encodeParameter,
+  payJson,
+  payloadHash,
+  u64,
+} from "./ccd-guard.ts";
+import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
+import { plain, printable } from "./display.ts";
+import { requestFromChallenge } from "./ccd-x402.ts";
+
+import {
+  deserializeTypeValue,
+  parseRawModuleSchema,
+  serializeSchemaType,
+} from "@concordium/web-sdk";
+
+export const CCD_DECIMALS = 6;
+export const DEFAULT_EXPIRES_IN_S = 600;
+
+/** Every number in an SDK answer is a bigint and its objects have no
+ * prototype; these come back as plain objects. */
+function plainJson(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(plainJson);
+  }
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, plainJson(v)]));
+  }
+  return value;
+}
+
+function record(value: unknown, what: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${what}: expected an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function only(value: unknown, what: string): [string, unknown] {
+  const entries = Object.entries(record(value, what));
+  if (entries.length !== 1) {
+    throw new Error(`${what}: expected one variant, got ${entries.length}`);
+  }
+  return entries[0];
+}
+
+function big(fields: Record<string, unknown>, name: string): bigint {
+  const v = fields[name];
+  if (typeof v !== "bigint") {
+    throw new Error(`${name}: expected a bigint`);
+  }
+  return v;
+}
+
+function hex32(value: unknown, what: string): string {
+  if (!Array.isArray(value) || value.length !== 32) {
+    throw new Error(`${what}: expected 32 bytes`);
+  }
+  return Buffer.from(
+    value.map((b) => {
+      if (typeof b !== "bigint" || b < 0n || b > 255n) {
+        throw new Error(`${what}: not a byte`);
+      }
+      return Number(b);
+    }),
+  ).toString("hex");
+}
+
+/** The registry's token id from the schema's hex: 8 bytes, little-endian. */
+function agentId(value: unknown): bigint {
+  if (typeof value !== "string" || !/^[0-9a-f]{16}$/.test(value)) {
+    throw new Error("payee_agent: expected 8 bytes of hex");
+  }
+  return Buffer.from(value, "hex").readBigUInt64LE();
+}
+
+function microCcd(value: unknown, what: string): bigint {
+  if (typeof value !== "string") {
+    throw new Error(`${what}: expected a string`);
+  }
+  return u64(value, what);
+}
+
+// ---- The guard's events ----------------------------------------------------
+
+/** What `pay` logs about its request, and the pruning it may do first. */
+export type GuardEvent =
+  | { kind: "Refused"; requestId: bigint; payeeAgent: bigint; payTo: string; amount: bigint; reason: string }
+  | {
+      kind: "Held";
+      requestId: bigint;
+      payeeAgent: bigint;
+      payTo: string;
+      amount: bigint;
+      reason: string;
+      payloadHash: string;
+    }
+  | {
+      kind: "Paid";
+      requestId: bigint;
+      payeeAgent: bigint;
+      payTo: string;
+      amount: bigint;
+      reference: string;
+      mode: string;
+    }
+  | { kind: "Expired"; requestId: bigint }
+  | { kind: "Other"; name: string };
+
+/** Each event's size: its tag, the u64 request id, the token id (a length
+ * byte and 8 bytes), an address and a u64 amount, then its own fields. The
+ * SDK ignores bytes after a value (12.0.2), so sizes are checked here. */
+const EVENT_BYTES: Record<string, number> = { Refused: 59, Held: 91, Paid: 91, Expired: 9 };
+
+/** The schema's type for the guard's events. */
+export function eventType(schema: Buffer): Uint8Array {
+  const parsed = parseRawModuleSchema({ type: "versioned", buffer: schema });
+  const contract = (parsed.module.contracts as Map<string, { event?: unknown }>).get(CONTRACT);
+  if (contract?.event === undefined) {
+    throw new Error("the schema has no event type");
+  }
+  return serializeSchemaType(contract.event as Parameters<typeof serializeSchemaType>[0]);
+}
+
+/** One logged event, read exactly. Events `pay` never logs come back as
+ * `Other`, by name, for the caller to refuse. */
+export function decodeEvent(types: Uint8Array, hex: string): GuardEvent {
+  if (!/^(?:[0-9a-f]{2})+$/.test(hex)) {
+    throw new Error("an event is not hex");
+  }
+  const bytes = Buffer.from(hex, "hex");
+  const [name, body] = only(plainJson(deserializeTypeValue(bytes, Buffer.from(types))), "event");
+  const expected = EVENT_BYTES[name];
+  if (expected === undefined) {
+    return { kind: "Other", name };
+  }
+  if (bytes.length !== expected) {
+    throw new Error(`${name}: expected ${expected} bytes, got ${bytes.length}`);
+  }
+  const f = record(body, name);
+  const requestId = big(f, "request_id");
+  if (name === "Expired") {
+    return { kind: "Expired", requestId };
+  }
+  const common = {
+    requestId,
+    payeeAgent: agentId(f.payee_agent),
+    payTo: accountJson(String(f.pay_to), "pay_to"),
+    amount: microCcd(f.amount, "amount"),
+  };
+  switch (name) {
+    case "Refused":
+      return { kind: "Refused", ...common, reason: only(f.reason, "reason")[0] };
+    case "Held":
+      return {
+        kind: "Held",
+        ...common,
+        reason: only(f.reason, "reason")[0],
+        payloadHash: hex32(f.payload_hash, "payload_hash"),
+      };
+    default:
+      return {
+        kind: "Paid",
+        ...common,
+        reference: hex32(f.reference, "reference"),
+        mode: only(f.mode, "mode")[0],
+      };
+  }
+}
+
+export type Decision = Extract<GuardEvent, { kind: "Refused" | "Held" | "Paid" }>;
+
+/** What one `pay` transaction decided, from its events: exactly one
+ * decision, about the request that was sent, and nothing else but the
+ * expiries of other requests a full queue pruned first. */
+export function decisionOf(types: Uint8Array, events: string[], sent: PayRequest): Decision {
+  const decoded = events.map((e) => decodeEvent(types, e));
+  const decisions = decoded.filter((e): e is Decision => e.kind !== "Expired" && e.kind !== "Other");
+  const other = decoded.find((e) => e.kind === "Other");
+  if (other !== undefined) {
+    throw new Error(`pay logged ${(other as { name: string }).name}`);
+  }
+  if (decisions.length !== 1) {
+    throw new Error(`pay logged ${decisions.length} decisions`);
+  }
+  const d = decisions[0];
+  if (decoded.some((e) => e.kind === "Expired" && e.requestId === d.requestId)) {
+    throw new Error(`request ${d.requestId} both decided and expired`);
+  }
+  if (
+    d.payeeAgent !== u64(sent.payeeAgent, "payee agent") ||
+    d.payTo !== sent.payTo ||
+    d.amount !== u64(sent.amountMicroCcd, "amount")
+  ) {
+    throw new Error(`request ${d.requestId} is not the payment that was sent`);
+  }
+  if (d.kind === "Paid" && d.reference !== Buffer.from(sent.reference).toString("hex")) {
+    throw new Error(`request ${d.requestId} was paid with another reference`);
+  }
+  if (d.kind === "Paid" && d.mode !== "Autonomous") {
+    throw new Error(`request ${d.requestId} was paid as ${d.mode} by pay`);
+  }
+  return d;
+}
+
+// ---- Views ---------------------------------------------------------------
+
+export interface GuardConfig {
+  owner: string;
+  agent: string;
+  approver: string;
+  registry: GuardAddress;
+  perPaymentMax: bigint;
+  dailyMax: bigint;
+  approvalAbove: bigint;
+  paused: boolean;
+  nextRequestId: bigint;
+  pendingCount: bigint;
+  windowSpent: bigint;
+}
+
+/** Three addresses, a contract address, three amounts, a bool, a u64, a
+ * u32 and an amount. */
+const CONFIG_BYTES = 32 * 3 + 16 + 8 * 3 + 1 + 8 + 4 + 8;
+
+async function call(node: GuardNode, entrypoint: string, parameter: Uint8Array): Promise<Uint8Array> {
+  const answer = await node.invoke(entrypoint, parameter);
+  if (answer.kind === "ok") {
+    return answer.returnValue;
+  }
+  throw new Error(
+    answer.kind === "reject"
+      ? `the guard refused ${entrypoint} (code ${answer.code})`
+      : `${entrypoint}: ${plain(answer.why)}`,
+  );
+}
+
+/** The guard's `view`, read exactly. */
+export async function guardConfig(node: GuardNode, schema: Buffer): Promise<GuardConfig> {
+  const bytes = await call(node, "view", new Uint8Array());
+  if (bytes.length !== CONFIG_BYTES) {
+    throw new Error(`view: expected ${CONFIG_BYTES} bytes, got ${bytes.length}`);
+  }
+  const v = record(decodeReturnValue(schema, "view", bytes), "view");
+  const registry = record(v.registry, "registry");
+  const policy = record(v.policy, "policy");
+  if (typeof v.paused !== "boolean") {
+    throw new Error("paused: expected a bool");
+  }
+  return {
+    owner: accountJson(String(v.owner), "owner"),
+    agent: accountJson(String(v.agent), "agent"),
+    approver: accountJson(String(v.approver), "approver"),
+    registry: { index: big(registry, "index"), subindex: big(registry, "subindex") },
+    perPaymentMax: microCcd(policy.per_payment_max, "per_payment_max"),
+    dailyMax: microCcd(policy.daily_max, "daily_max"),
+    approvalAbove: microCcd(policy.approval_above, "approval_above"),
+    paused: v.paused,
+    nextRequestId: big(v, "next_request_id"),
+    pendingCount: big(v, "pending_count"),
+    windowSpent: microCcd(v.window_spent, "window_spent"),
+  };
+}
+
+export interface HeldRequest {
+  payload: PaymentPayloadJson;
+  reason: string;
+  heldAtMs: bigint;
+}
+
+/** A tag, then the payload (u64, token id, address, amount, 32 bytes,
+ * timestamp), its reason and when it was held. */
+const PENDING_BYTES = 1 + (8 + 9 + 32 + 8 + 32 + 8) + 1 + 8;
+
+/** The guard's `viewPending` for one request: what the approver will be
+ * shown, or null when nothing waits under that id. */
+export async function heldRequest(
+  node: GuardNode,
+  schema: Buffer,
+  requestId: bigint,
+): Promise<HeldRequest | null> {
+  const id = u64(requestId, "request id");
+  const bytes = await call(node, "viewPending", encodeParameter(schema, "viewPending", id));
+  if (bytes.length !== 1 && bytes.length !== PENDING_BYTES) {
+    throw new Error(`viewPending: expected 1 or ${PENDING_BYTES} bytes, got ${bytes.length}`);
+  }
+  const [tag, body] = only(decodeReturnValue(schema, "viewPending", bytes), "viewPending");
+  if (tag === "None") {
+    if (bytes.length !== 1) {
+      throw new Error("viewPending: None with a body");
+    }
+    return null;
+  }
+  if (tag !== "Some" || bytes.length !== PENDING_BYTES || !Array.isArray(body) || body.length !== 1) {
+    throw new Error("viewPending: not an option");
+  }
+  const pending = record(body[0], "pending");
+  const p = record(pending.payload, "payload");
+  if (big(p, "request_id") !== id) {
+    throw new Error(`viewPending: asked for ${id}, the guard answered for ${String(p.request_id)}`);
+  }
+  if (typeof pending.held_at !== "string" || typeof p.expires_at !== "string") {
+    throw new Error("viewPending: timestamps must be strings");
+  }
+  const heldAt = Date.parse(pending.held_at);
+  if (!Number.isSafeInteger(heldAt)) {
+    throw new Error("held_at: not a time");
+  }
+  return {
+    payload: {
+      request_id: id,
+      payee_agent: String(p.payee_agent),
+      pay_to: accountJson(String(p.pay_to), "pay_to"),
+      amount: microCcd(p.amount, "amount").toString(),
+      reference: Array.from(Buffer.from(hex32(p.reference, "reference"), "hex")),
+      expires_at: p.expires_at,
+    },
+    reason: only(pending.reason, "reason")[0],
+    heldAtMs: BigInt(heldAt),
+  };
+}
+
+/** Refuses a set-up where the guard wouldn't take this account's requests,
+ * or where the agent's key could spend outside it. The guard compares its
+ * caller with the agent exactly, so an alias of the agent's account would be
+ * refused by every call. Concordium has no key limited to one entrypoint
+ * (NEAR's function-call key), so the account must hold no CCD of its own:
+ * its fees are sponsored, and whatever it holds, it can send anywhere.
+ * `allowedMicroCcd` is for dust someone else sent; it defaults to none. */
+export async function checkAgent(
+  node: GuardNode,
+  config: GuardConfig,
+  agent: string,
+  allowedMicroCcd = 0n,
+): Promise<void> {
+  if (config.agent !== accountJson(agent, "agent")) {
+    throw new Error(`the guard's agent is ${config.agent}, not ${agent}`);
+  }
+  const balance = await node.accountMicroCcd(agent);
+  if (balance > allowedMicroCcd) {
+    throw new Error(
+      `refusing to run: the agent's account holds ${ccd(balance)}, which it can spend outside the guard; ` +
+        `move it to the guard or the owner (allowed: ${ccd(allowedMicroCcd)})`,
+    );
+  }
+}
+
+// ---- The tool --------------------------------------------------------------
+
+export interface DirectInput {
+  payee_agent: string;
+  pay_to: string;
+  /** In CCD, as the invoice writes it ("1.5"). */
+  amount: string;
+  /** 32 bytes of hex, recorded with the payment; zeros if left out. */
+  reference?: string;
+  expires_in_s?: number;
+}
+
+export type CcdPayInput = { x402: unknown } | DirectInput;
+
+const DIRECT_FIELDS = ["payee_agent", "pay_to", "amount", "reference", "expires_in_s"];
+
+/** `pay`'s input as it arrives from a model: either an x402 challenge, or a
+ * payment named field by field. Anything unexpected is refused. */
+export function parseCcdPayInput(value: unknown): CcdPayInput {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("pay takes an object");
+  }
+  const input = value as Record<string, unknown>;
+  const keys = Object.keys(input);
+  if (keys.includes("x402")) {
+    if (keys.length !== 1) {
+      throw new Error("an x402 challenge comes alone: the challenge says what to pay");
+    }
+    return { x402: input.x402 };
+  }
+  for (const key of keys) {
+    if (!DIRECT_FIELDS.includes(key)) {
+      throw new Error(`pay has no input ${printable(key)}`);
+    }
+  }
+  const { payee_agent, pay_to, amount, reference, expires_in_s } = input;
+  if (typeof payee_agent !== "string" || !/^(?:0|[1-9]\d*)$/.test(payee_agent)) {
+    throw new Error("payee_agent must be the payee's token id in the registry, in decimal");
+  }
+  if (typeof pay_to !== "string") {
+    throw new Error("pay_to must be a Concordium account address");
+  }
+  if (typeof amount !== "string") {
+    throw new Error('amount must be a string such as "1.5", in CCD');
+  }
+  if (reference !== undefined && (typeof reference !== "string" || !/^[0-9a-f]{64}$/.test(reference))) {
+    throw new Error("reference must be 64 lowercase hex characters");
+  }
+  if (expires_in_s !== undefined && typeof expires_in_s !== "number") {
+    throw new Error("expires_in_s must be a number of seconds");
+  }
+  return {
+    payee_agent,
+    pay_to,
+    amount,
+    ...(reference === undefined ? {} : { reference }),
+    ...(expires_in_s === undefined ? {} : { expires_in_s }),
+  };
+}
+
+export interface CcdSender {
+  /** Submits the guard's `pay` with these parameter bytes, from the agent's
+   * account, and waits for finalization. */
+  pay(parameter: Uint8Array): Promise<CcdSubmission>;
+}
+
+export type CcdPayStatus = "paid" | "refused" | "pending" | "rejected" | "unknown";
+
+export interface CcdPayReport {
+  status: CcdPayStatus;
+  text: string;
+  request_id: string | null;
+  tx_hash: string | null;
+  /** For x402: the reference the facilitator checks, in hex. */
+  reference: string | null;
+}
+
+function ccd(micro: bigint): string {
+  return `${formatAmount(micro.toString(), CCD_DECIMALS)} CCD`;
+}
+
+/** The guard's error names by reject code (-1 is the first variant), as
+ * concordium-std's `Reject` derive numbers them; vectors pin the list. */
+export const ERROR_NAMES = [
+  "ParseParams",
+  "LogFailed",
+  "NotAgent",
+  "NotApprover",
+  "NotOwner",
+  "NotOwnerOrApprover",
+  "ZeroAmount",
+  "AlreadyExpired",
+  "ExpiryTooFar",
+  "InvalidPolicy",
+  "InvalidRoles",
+  "NoSuchRequest",
+  "PayloadMismatch",
+  "Paused",
+  "CannotAfford",
+  "RegistryUnavailable",
+  "TransferFailed",
+  "Overflow",
+];
+
+export function errorName(code: number | null): string | null {
+  if (code === null || !Number.isInteger(code) || code > -1 || code < -ERROR_NAMES.length) {
+    return null;
+  }
+  return ERROR_NAMES[-code - 1];
+}
+
+function report(
+  d: Decision,
+  sent: PayRequest,
+  json: PayJson,
+  deps: { guard: GuardAddress; schema: Buffer },
+  txHash: string,
+  reference: string | null,
+): CcdPayReport {
+  const id = d.requestId;
+  const to = `${sent.payTo} (agent ${d.payeeAgent})`;
+  const lines = ((): string[] => {
+    switch (d.kind) {
+      case "Paid":
+        return [`paid: ${ccd(d.amount)} to ${to} (request ${id})`];
+      case "Refused":
+        return [`refused (${d.reason}): nothing was sent or reserved (request ${id})`];
+      case "Held": {
+        // The payload the guard stored, if it is the one sent: the approver
+        // compares the same hash.
+        const payload: PaymentPayloadJson = { request_id: id, ...json };
+        const ours = payloadHash(deps.schema, deps.guard, payload);
+        return [
+          `pending (${d.reason}): request ${id} waits for a human`,
+          `amount    ${ccd(d.amount)} (${d.amount} microCCD)`,
+          `receiver  ${to}`,
+          `expires   ${json.expires_at}`,
+          `reference ${Buffer.from(sent.reference).toString("hex")}`,
+          `hash      ${d.payloadHash}`,
+          ...(ours === d.payloadHash
+            ? []
+            : [`WARNING: the guard's hash is not this payload's (${ours}). Do not approve.`]),
+          `The approver reads it from the guard (viewPending ${id}) and approves that exact payload.`,
+        ];
+      }
+    }
+  })();
+  if (reference !== null) {
+    lines.push(`x402 reference ${reference}`);
+  }
+  lines.push(`transaction ${txHash}`);
+  const status = d.kind === "Paid" ? "paid" : d.kind === "Refused" ? "refused" : "pending";
+  return { status, text: lines.join("\n"), request_id: id.toString(), tx_hash: txHash, reference };
+}
+
+function unknown(why: string, txHash: string | null, reference: string | null): CcdPayReport {
+  const tx = txHash === null ? "" : ` Transaction ${txHash}.`;
+  return {
+    status: "unknown",
+    text: `unknown: ${plain(why)}. The payment may still go through.${tx}\nDo not pay again before checking.`,
+    request_id: null,
+    tx_hash: txHash,
+    reference,
+  };
+}
+
+/** The request a direct input names, against chain time. */
+export function directRequest(input: DirectInput, nowMs: number): PayRequest {
+  const expiresIn = input.expires_in_s ?? DEFAULT_EXPIRES_IN_S;
+  if (!Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn * 1000 > MAX_EXPIRY_MS) {
+    throw new Error(`expires_in_s must be a whole number from 1 to ${MAX_EXPIRY_MS / 1000}`);
+  }
+  return {
+    payeeAgent: input.payee_agent,
+    payTo: input.pay_to,
+    amountMicroCcd: parseAmount(input.amount, CCD_DECIMALS),
+    reference: input.reference === undefined ? new Uint8Array(32) : Buffer.from(input.reference, "hex"),
+    expiresAtMs: nowMs + expiresIn * 1000,
+  };
+}
+
+/** Asks the guard for one payment. Throws, before anything is sent, on
+ * input the guard would refuse to read; everything after sending comes back
+ * as a report, because by then the payment may have happened. */
+export async function ccdPay(
+  input: CcdPayInput,
+  deps: { guard: GuardAddress; node: GuardNode; schema: Buffer; sender: CcdSender },
+): Promise<CcdPayReport> {
+  const { guard, node, schema, sender } = deps;
+  // Chain time, not this machine's: the guard checks expiry against it.
+  const now = await node.chainTimeMs();
+  let request: PayRequest;
+  let reference: string | null = null;
+  if ("x402" in input) {
+    const config = await guardConfig(node, schema);
+    const from = requestFromChallenge(input.x402, config.registry, now);
+    request = from.request;
+    reference = from.reference;
+  } else {
+    request = directRequest(input, now);
+  }
+  const json = payJson(request, now);
+  const parameter = encodeParameter(schema, "pay", json);
+
+  const sent = await sender.pay(parameter);
+  switch (sent.kind) {
+    case "rejected": {
+      const name = errorName(sent.code);
+      return {
+        status: "rejected",
+        text: `rejected, nothing changed: ${name ?? plain(sent.why)}\ntransaction ${sent.tx_hash}`,
+        request_id: null,
+        tx_hash: sent.tx_hash,
+        reference,
+      };
+    }
+    case "unknown":
+      return unknown(sent.why, sent.tx_hash, reference);
+    case "final":
+      try {
+        const decision = decisionOf(eventType(schema), sent.events, request);
+        return report(decision, request, json, deps, sent.tx_hash, reference);
+      } catch (e) {
+        return unknown(`the guard's events couldn't be read (${(e as Error).message})`, sent.tx_hash, reference);
+      }
+  }
+}
+
+// ---- The MCP tool ----------------------------------------------------------
+
+export const CCD_SERVER = { name: "concordium-spend-guard", version: "0.1.0" };
+
+export const CCD_PAY_TOOL = {
+  name: "pay",
+  title: "Pay through concordium-spend-guard",
+  description:
+    "Ask the spending guard to make one CCD payment to an agent in its registry. The guard " +
+    "holds the funds and decides: the answer is paid, refused, or pending (held for a human, " +
+    "who approves the exact payment). It pays the registry's wallet for the payee's agent and " +
+    "nothing else. Give either `x402` alone (the 402 challenge, as received) or `payee_agent`, " +
+    "`pay_to` and `amount`. This tool can do nothing else, and it cannot approve anything. " +
+    "After `unknown`, do not pay again before checking: the payment may have gone through.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      x402: {
+        type: "object",
+        description:
+          "An x402 version 2 PaymentRequired challenge, unchanged. Its `exact` CCD requirements " +
+          "on Concordium testnet must name the payee in extra.agentRegistry and extra.agentTokenId.",
+      },
+      payee_agent: { type: "string", description: "The payee's token id in the registry, in decimal." },
+      pay_to: { type: "string", description: "The payee agent's wallet, as the registry lists it." },
+      amount: { type: "string", description: 'In CCD, as the invoice writes it, such as "1.5".' },
+      reference: {
+        type: "string",
+        description: "32 bytes of hex the guard records with the payment, such as an invoice hash.",
+      },
+      expires_in_s: {
+        type: "integer",
+        minimum: 1,
+        maximum: MAX_EXPIRY_MS / 1000,
+        default: DEFAULT_EXPIRES_IN_S,
+        description: "How long a human has to approve, if it comes to that.",
+      },
+    },
+    additionalProperties: false,
+  },
+};

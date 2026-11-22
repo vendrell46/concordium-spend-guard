@@ -84,11 +84,22 @@ On 20 Nov, `cargo concordium build` (cargo-concordium 5.0.0, installed into a sa
 
 ### The client's vectors
 
-[`vectors/client.json`](vectors/client.json) is written by `guard/tests/schema.rs` from the guard's own types: each `pay`, `approve`, `reject` and `viewPending` parameter, each `pay` and `approve` outcome, `viewPending`'s answer, three errors, and three payload hashes, as bytes and as the schema's JSON. The cases include every field at its largest, a request id past 2^53 and an expiry with milliseconds. The client's [`ccd-guard.test.ts`](../client/test/ccd-guard.test.ts) encodes each one with `@concordium/web-sdk` and the committed schema, decodes each answer, and recomputes each hash (after a change: `tools/clean env UPDATE_VECTORS=1 scripts/ccd-test.sh --offline --locked`). What the SDK does that the client has to allow for:
+[`vectors/client.json`](vectors/client.json) is written by `guard/tests/schema.rs` from the guard's own types: each `pay`, `approve`, `reject` and `viewPending` parameter, each `pay` and `approve` outcome, `viewPending`'s and `view`'s answers, three errors, the events a `pay` logs, every error's reject code, and three payload hashes, as bytes and as the schema's JSON. The cases include every field at its largest, a request id past 2^53 and an expiry with milliseconds. The client's [`ccd-guard.test.ts`](../client/test/ccd-guard.test.ts) encodes each one with `@concordium/web-sdk` and the committed schema, decodes each answer, and recomputes each hash (after a change: `tools/clean env UPDATE_VECTORS=1 scripts/ccd-test.sh --offline --locked`). What the SDK does that the client has to allow for:
 
 - It reads every number in an answer as a `bigint`, and builds objects with no prototype. The client keeps request ids as bigints end to end: read as a plain JSON number, 2^53 + 1 becomes 2^53, another request (a test shows it).
 - It ignores bytes after an answer (12.0.2): `Paid` with an extra byte decodes as `Paid`. The client checks each outcome's size, so an answer is read exactly, as the guard reads the registry's.
 - Its `AccountAddress.toBase58` returns the string it was given; the address check is its `fromBase58` (50 characters, base58check, version 1).
+
+## The `pay` tool on Concordium
+
+[`client/src/ccd-pay.ts`](../client/src/ccd-pay.ts) is near-spend-guard's `pay` tool for this guard, with the same answers (paid, refused, pending; rejected when the guard refused to run; unknown when nothing says). It takes either a payment field by field (`payee_agent`, `pay_to`, `amount` in CCD, an optional 32-byte `reference`) or an x402 challenge as received. The node is reached through [`client/src/ccd-node.ts`](../client/src/ccd-node.ts), an adapter from the SDK's gRPC client tested against the SDK's own answer shapes. Two facts about Concordium shape it:
+
+- **A finalized transaction has no return value, only events.** The tool reads what `pay` decided from the guard's events, which are split across the `Interrupted` and `Updated` elements whenever the guard calls out (the registry, the transfer). It wants exactly one decision about the payment it sent, with that payee, amount and reference; the only other events allowed are the expiries a full queue prunes first. Anything else is `unknown`, never "nothing moved".
+- **A failed transaction changes nothing but the fee.** Unlike NEAR's, every failure is "rejected, nothing changed", named from its reject code (`-1` is `ParseParams`, the first variant; the vectors pin all 18).
+
+It refuses to start unless the guard's agent is this account exactly and the account holds no CCD: Concordium has no key limited to one entrypoint, so the agent's fees are sponsored, and anything it held it could send anywhere.
+
+**x402** ([`client/src/ccd-x402.ts`](../client/src/ccd-x402.ts)). Our extension of the `exact` scheme names the payee's agent in the requirements: `extra.agentRegistry` (`"<12802,0>"`) and `extra.agentTokenId` (decimal). The tool takes the first entry it can pay (scheme `exact`, testnet, CCD, the guard's own registry) and refuses mainnet. The payment expires with the challenge (`maxTimeoutSeconds`), so a payment held for a human can't be approved after the resource is gone. Its `reference` is `sha256("concordium-spend-guard/x402/v1" ‖ JCS({x402Version, resource, accepted}))`: the payment payload without its signed transaction, so a facilitator can recompute it from what it is sent, and an edited challenge gives another reference.
 
 ## Running the tests
 
@@ -110,4 +121,4 @@ The module isn't byte-identical across machines (macOS and Linux built different
 ## Not done yet
 
 - The testnet deploy, which needs Carlos's testnet account.
-- The `pay` MCP tool on `@concordium/web-sdk` (its parameters and answers are done: [`client/src/ccd-guard.ts`](../client/src/ccd-guard.ts)), the x402 flow and our facilitator's check of a guard payment.
+- The `pay` tool's sender (signing the sponsored `pay` update, waiting for finalization) and its `bin/` entry; the x402 round trip (sending the payment payload) and our facilitator's check of a guard payment. The tool's logic, the node adapter and the challenge mapping are done (see above).

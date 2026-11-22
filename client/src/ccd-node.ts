@@ -1,0 +1,201 @@
+// What the `pay` tool needs from a Concordium node, and the adapter from
+// @concordium/web-sdk's gRPC client. The tool's logic sees only `GuardNode`
+// and plain bytes, so its tests run against a mock with the SDK's own answer
+// shapes, and no other SDK type leaks into it.
+//
+// Two facts about Concordium shape this file:
+// - A finalized transaction carries no return value, only events. The
+//   outcome of a submitted `pay` is read from the guard's events (in
+//   ccd-pay.ts); only a dry run (`invokeContract`) returns the outcome.
+// - A failed transaction changes nothing but the fee: every effect is
+//   reverted. So, unlike NEAR's, a failure here is always "nothing moved".
+
+import {
+  AccountAddress,
+  ContractAddress,
+  ContractEvent,
+  ContractName,
+  EntrypointName,
+  Parameter,
+  ReceiveName,
+  RejectReasonTag,
+  ReturnValue,
+  TransactionEventTag,
+  TransactionKindString,
+  TransactionHash,
+  TransactionSummaryType,
+} from "@concordium/web-sdk";
+import type {
+  AccountInfo,
+  BlockInfo,
+  BlockItemSummary,
+  ContractContext,
+  InvokeContractResult,
+} from "@concordium/web-sdk";
+
+import { CONTRACT } from "./ccd-guard.ts";
+
+export interface GuardAddress {
+  index: bigint;
+  subindex: bigint;
+}
+
+/** A dry run's answer. `reject` is the guard's own refusal to run (its
+ * error code, and the error's bytes when the node sends them); `failed` is
+ * anything else, which says nothing about the guard. */
+export type Invoked =
+  | { kind: "ok"; returnValue: Uint8Array }
+  | { kind: "reject"; code: number; returnValue: Uint8Array | null }
+  | { kind: "failed"; why: string };
+
+export interface GuardNode {
+  /** Runs an entrypoint of the guard without a transaction. */
+  invoke(entrypoint: string, parameter: Uint8Array, invoker?: string): Promise<Invoked>;
+  /** The last finalized block's slot time, in ms. The guard checks expiry
+   * against the slot time of the block that runs `pay`, which is later. */
+  chainTimeMs(): Promise<number>;
+  /** An account's whole balance in microCCD, staked and locked included. */
+  accountMicroCcd(address: string): Promise<bigint>;
+}
+
+/** What a submitted transaction came to, as far as the guard is concerned.
+ * `events` are the guard's own, hex, in the order it logged them. */
+export type CcdSubmission =
+  | { kind: "final"; events: string[]; tx_hash: string }
+  | { kind: "rejected"; code: number | null; why: string; tx_hash: string }
+  | { kind: "unknown"; why: string; tx_hash: string | null };
+
+export type GrpcLike = {
+  invokeContract(context: ContractContext): Promise<InvokeContractResult>;
+  getBlockInfo(): Promise<BlockInfo>;
+  getAccountInfo(account: AccountAddress.Type): Promise<AccountInfo>;
+};
+
+function receiveName(entrypoint: string): ReceiveName.Type {
+  return ReceiveName.create(ContractName.fromString(CONTRACT), EntrypointName.fromString(entrypoint));
+}
+
+function contractOf(guard: GuardAddress): ContractAddress.Type {
+  return ContractAddress.create(guard.index, guard.subindex);
+}
+
+/** The SDK's answer to `invokeContract`, as an `Invoked`. Only a rejection
+ * by the guard itself, in the entrypoint that was called, counts as the
+ * guard's: anything else (an unknown reason, another contract, out of
+ * energy) is `failed`. */
+export function invokedOf(
+  result: InvokeContractResult,
+  guard: GuardAddress,
+  entrypoint: string,
+): Invoked {
+  if (result.tag === "success") {
+    if (result.returnValue === undefined) {
+      return { kind: "failed", why: "the node sent no return value" };
+    }
+    return { kind: "ok", returnValue: ReturnValue.toBuffer(result.returnValue) };
+  }
+  const reason = result.reason;
+  if (reason === null) {
+    return { kind: "failed", why: "the node's reason is unknown to this SDK" };
+  }
+  if (
+    reason.tag === RejectReasonTag.RejectedReceive &&
+    ContractAddress.equals(reason.contractAddress, contractOf(guard)) &&
+    ReceiveName.equals(reason.receiveName, receiveName(entrypoint))
+  ) {
+    const bytes = result.returnValue === undefined ? null : ReturnValue.toBuffer(result.returnValue);
+    return { kind: "reject", code: reason.rejectReason, returnValue: bytes };
+  }
+  return { kind: "failed", why: `the call failed: ${reason.tag}` };
+}
+
+/** The guard's events in a finalized transaction's summary. Events logged
+ * before the guard calls out (the registry, a transfer) are in an
+ * `Interrupted` element, the rest in its `Updated`; both are read, in order.
+ * Anything this SDK can't read, or a summary that isn't one update to the
+ * guard's `entrypoint`, is `unknown`: it can't be read as "nothing moved". */
+export function submissionOf(
+  summary: BlockItemSummary,
+  guard: GuardAddress,
+  entrypoint: string,
+): CcdSubmission {
+  const tx_hash = TransactionHash.toHexString(summary.hash);
+  if (summary.type !== TransactionSummaryType.AccountTransaction) {
+    return { kind: "unknown", why: `not an account transaction: ${summary.type}`, tx_hash };
+  }
+  if (summary.transactionType === TransactionKindString.Failed) {
+    const reason = summary.rejectReason;
+    const ours =
+      reason !== null &&
+      reason.tag === RejectReasonTag.RejectedReceive &&
+      ContractAddress.equals(reason.contractAddress, contractOf(guard)) &&
+      ReceiveName.equals(reason.receiveName, receiveName(entrypoint));
+    return {
+      kind: "rejected",
+      code: ours ? reason.rejectReason : null,
+      why: reason === null ? "a reason unknown to this SDK" : reason.tag,
+      tx_hash,
+    };
+  }
+  if (summary.transactionType !== TransactionKindString.Update) {
+    return { kind: "unknown", why: `not a contract update: ${summary.transactionType}`, tx_hash };
+  }
+  const contract = contractOf(guard);
+  const method = receiveName(entrypoint);
+  const events: string[] = [];
+  let calls = 0;
+  for (const element of summary.events) {
+    if (element === null) {
+      return { kind: "unknown", why: "an event unknown to this SDK", tx_hash };
+    }
+    if (element.tag === TransactionEventTag.Updated && ContractAddress.equals(element.address, contract)) {
+      if (!ReceiveName.equals(element.receiveName, method)) {
+        return { kind: "unknown", why: `the guard ran ${element.receiveName.toString()}`, tx_hash };
+      }
+      calls += 1;
+    }
+    if (
+      (element.tag === TransactionEventTag.Interrupted || element.tag === TransactionEventTag.Updated) &&
+      ContractAddress.equals(element.address, contract)
+    ) {
+      events.push(...element.events.map((e) => ContractEvent.toHexString(e)));
+    }
+  }
+  if (calls !== 1) {
+    return { kind: "unknown", why: `the guard ran ${calls} times in one transaction`, tx_hash };
+  }
+  return { kind: "final", events, tx_hash };
+}
+
+/** A `GuardNode` over @concordium/web-sdk's `ConcordiumGRPCClient`. */
+export function grpcGuardNode(client: GrpcLike, guard: GuardAddress): GuardNode {
+  const contract = contractOf(guard);
+  return {
+    async invoke(entrypoint, parameter, invoker) {
+      const result = await client.invokeContract({
+        contract,
+        method: receiveName(entrypoint),
+        parameter: Parameter.fromBuffer(parameter),
+        ...(invoker === undefined ? {} : { invoker: AccountAddress.fromBase58(invoker) }),
+      });
+      return invokedOf(result, guard, entrypoint);
+    },
+    async chainTimeMs() {
+      const ms = (await client.getBlockInfo()).blockSlotTime.getTime();
+      if (!Number.isSafeInteger(ms) || ms <= 0) {
+        throw new Error(`the node's block time is not a time: ${ms}`);
+      }
+      return ms;
+    },
+    async accountMicroCcd(address) {
+      const info = await client.getAccountInfo(AccountAddress.fromBase58(address));
+      // Not `CcdAmount.toMicroCcd`, which returns a big.js number: compared
+      // with a bigint, it would never be "more".
+      const micro = info.accountAmount?.microCcdAmount;
+      if (typeof micro !== "bigint") {
+        throw new Error("the node's account balance is not an amount");
+      }
+      return micro;
+    },
+  };
+}

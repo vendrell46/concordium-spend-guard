@@ -329,10 +329,9 @@ fn every_event_round_trips_and_none_is_missing() {
     }
 }
 
-#[test]
-fn every_error_round_trips_and_none_is_missing() {
-    let s = schema();
-    let all = [
+/// Every `Error`, in declaration order (the order of their tags and codes).
+fn all_errors() -> Vec<Error> {
+    vec![
         Error::ParseParams,
         Error::LogFailed,
         Error::NotAgent,
@@ -351,7 +350,13 @@ fn every_error_round_trips_and_none_is_missing() {
         Error::RegistryUnavailable,
         Error::TransferFailed,
         Error::Overflow,
-    ];
+    ]
+}
+
+#[test]
+fn every_error_round_trips_and_none_is_missing() {
+    let s = schema();
+    let all = all_errors();
     for name in declared_entrypoints() {
         let ty = s.get_receive_error_schema(CONTRACT, &name).unwrap();
         let Type::Enum(variants) = &ty else {
@@ -511,6 +516,41 @@ fn the_client_vectors_are_current() {
         &rv("viewPending"),
         &to_bytes(&None::<Pending>),
     ));
+    // What the `pay` tool checks before it starts: whose agent, which
+    // registry, paused or not.
+    let config = ConfigView {
+        owner: ALICE,
+        agent: BOB,
+        approver: AccountAddress([0x33; 32]),
+        registry: ContractAddress::new(12802, 0),
+        policy: policy(),
+        paused: false,
+        next_request_id: 259,
+        pending_count: 2,
+        window_spent: Amount::from_micro_ccd(1_500_000),
+    };
+    let config_largest = ConfigView {
+        owner: AccountAddress([0xff; 32]),
+        agent: AccountAddress(core::array::from_fn(|i| i as u8)),
+        approver: AccountAddress([0xfe; 32]),
+        registry: ContractAddress::new(u64::MAX, u64::MAX),
+        policy: Policy {
+            per_payment_max: Amount::from_micro_ccd(u64::MAX),
+            daily_max: Amount::from_micro_ccd(u64::MAX),
+            approval_above: Amount::from_micro_ccd(u64::MAX),
+        },
+        paused: true,
+        next_request_id: u64::MAX,
+        pending_count: u32::MAX,
+        window_spent: Amount::from_micro_ccd(u64::MAX),
+    };
+    return_values.push(vector("typical", "view", &rv("view"), &to_bytes(&config)));
+    return_values.push(vector(
+        "paused, largest",
+        "view",
+        &rv("view"),
+        &to_bytes(&config_largest),
+    ));
     let errors: Vec<_> = [
         ("NotAgent", Error::NotAgent),
         ("ExpiryTooFar", Error::ExpiryTooFar),
@@ -519,8 +559,85 @@ fn the_client_vectors_are_current() {
     .iter()
     .map(|(case, e)| vector(case, "pay", &err("pay"), &to_bytes(e)))
     .collect();
+    // A failed transaction's summary carries only the reject code, not the
+    // error's bytes: the tool names the error from these.
+    let reject_codes: Vec<_> = all_errors()
+        .into_iter()
+        .map(|e| {
+            json!({
+                "error": format!("{e:?}"),
+                "code": concordium_std::Reject::from(e).error_code.get(),
+            })
+        })
+        .collect();
     // sha256(PAYLOAD_DOMAIN ‖ guard address ‖ payload): guard.rs checks the
     // contract's `payloadHash` against the same formula.
+    let hash_of = |guard: &ContractAddress, p: &PaymentPayload| -> [u8; 32] {
+        let mut bytes = ccd_spend_guard::PAYLOAD_DOMAIN.to_vec();
+        bytes.extend(to_bytes(guard));
+        bytes.extend(to_bytes(p));
+        sha2::Sha256::digest(&bytes).into()
+    };
+    // A submitted transaction carries no return value, only events: the
+    // `pay` tool reads its outcome from these. The Held one carries the true
+    // hash of `above_2_53` at guard <1,7>, so the tool's own check passes.
+    let ev = s.get_event_schema(CONTRACT).unwrap();
+    let events: Vec<_> = [
+        (
+            "Refused",
+            GuardEvent::Refused {
+                request_id: 1,
+                payee_agent: typical.payee_agent,
+                pay_to: typical.pay_to,
+                amount: typical.amount,
+                reason: RefusalReason::PayeeRevoked,
+            },
+        ),
+        (
+            "Held, request id above 2^53",
+            GuardEvent::Held {
+                request_id: above_2_53.request_id,
+                payee_agent: above_2_53.payee_agent,
+                pay_to: above_2_53.pay_to,
+                amount: above_2_53.amount,
+                reason: HoldReason::AboveThreshold,
+                payload_hash: hash_of(&ContractAddress::new(1, 7), &above_2_53),
+            },
+        ),
+        (
+            "Paid",
+            GuardEvent::Paid {
+                request_id: typical.request_id,
+                payee_agent: typical.payee_agent,
+                pay_to: typical.pay_to,
+                amount: typical.amount,
+                reference: typical.reference,
+                mode: PayMode::Autonomous,
+            },
+        ),
+        (
+            "Paid, approved",
+            GuardEvent::Paid {
+                request_id: typical.request_id,
+                payee_agent: typical.payee_agent,
+                pay_to: typical.pay_to,
+                amount: typical.amount,
+                reference: typical.reference,
+                mode: PayMode::Approved,
+            },
+        ),
+        ("Expired", GuardEvent::Expired { request_id: 4 }),
+        (
+            "Deposited",
+            GuardEvent::Deposited {
+                from: Address::Account(ALICE),
+                amount: Amount::from_ccd(1),
+            },
+        ),
+    ]
+    .iter()
+    .map(|(case, e)| vector(case, "event", &ev, &to_bytes(e)))
+    .collect();
     let hashes: Vec<_> = [
         ("agent 5", ContractAddress::new(12900, 0), &typical),
         (
@@ -536,14 +653,11 @@ fn the_client_vectors_are_current() {
     ]
     .iter()
     .map(|(case, guard, p)| {
-        let mut bytes = ccd_spend_guard::PAYLOAD_DOMAIN.to_vec();
-        bytes.extend(to_bytes(guard));
-        bytes.extend(to_bytes(*p));
         json!({
             "case": case,
             "guard": {"index": guard.index, "subindex": guard.subindex},
             "payload": round_trip(&param("approve"), &to_bytes(*p)),
-            "hash": hex(&sha2::Sha256::digest(&bytes)),
+            "hash": hex(&hash_of(guard, p)),
         })
     })
     .collect();
@@ -551,12 +665,14 @@ fn the_client_vectors_are_current() {
         "about": "Written by concordium/guard/tests/schema.rs from the guard's types \
                   and its schema; regenerate with UPDATE_VECTORS=1. The client's tests \
                   encode each `json` with @concordium/web-sdk and the committed schema \
-                  and expect `hex`, decode each `hex` back to `json`, and recompute \
-                  each payload hash.",
+                  and expect `hex`, decode each `hex` back to `json` (events through \
+                  the schema's event type), and recompute each payload hash.",
         "contract": CONTRACT,
         "parameters": parameters,
         "return_values": return_values,
         "errors": errors,
+        "events": events,
+        "reject_codes": reject_codes,
         "payload_hashes": hashes,
     }))
     .unwrap()

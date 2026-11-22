@@ -58,13 +58,34 @@ export const PAY_TOOL = {
   },
 };
 
-type RunPay = (args: unknown) => Promise<PayReport>;
+/** One tool, as `tools/list` shows it. */
+export interface Tool {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: object;
+}
+
+export interface ServerInfo {
+  name: string;
+  version: string;
+}
+
+export const NEAR_SERVER: ServerInfo = { name: "near-spend-guard", version: "0.1.0" };
+
+/** What either chain's `pay` reports: `PayReport` on NEAR, `CcdPayReport`
+ * on Concordium. */
+type RunPay = (args: unknown) => Promise<Pick<PayReport, "status" | "text">>;
 type Response = { result: unknown } | { error: { code: number; message: string } };
 
 const OK_STATUSES = ["paid", "pending", "refused"];
 
-async function callTool(params: { name?: unknown; arguments?: unknown }, run: RunPay): Promise<Response> {
-  if (params.name !== PAY_TOOL.name) {
+async function callTool(
+  params: { name?: unknown; arguments?: unknown },
+  run: RunPay,
+  tool: Tool,
+): Promise<Response> {
+  if (params.name !== tool.name) {
     return { error: { code: -32602, message: `unknown tool: ${String(params.name)}` } };
   }
   try {
@@ -78,7 +99,13 @@ async function callTool(params: { name?: unknown; arguments?: unknown }, run: Ru
   }
 }
 
-async function answer(method: string, params: unknown, run: RunPay): Promise<Response> {
+async function answer(
+  method: string,
+  params: unknown,
+  run: RunPay,
+  tool: Tool,
+  server: ServerInfo,
+): Promise<Response> {
   switch (method) {
     case "initialize": {
       const asked = (params as { protocolVersion?: unknown } | undefined)?.protocolVersion;
@@ -89,24 +116,30 @@ async function answer(method: string, params: unknown, run: RunPay): Promise<Res
         result: {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "near-spend-guard", version: "0.1.0" },
+          serverInfo: server,
         },
       };
     }
     case "ping":
       return { result: {} };
     case "tools/list":
-      return { result: { tools: [PAY_TOOL] } };
+      return { result: { tools: [tool] } };
     case "tools/call":
-      return callTool((params ?? {}) as { name?: unknown; arguments?: unknown }, run);
+      return callTool((params ?? {}) as { name?: unknown; arguments?: unknown }, run, tool);
     default:
       return { error: { code: -32601, message: `no method ${method}` } };
   }
 }
 
 /** Serves until `input` ends. Calls run side by side, each answered when it's
- * done; a client matches them by id. */
-export async function serve(input: Readable, output: Writable, run: RunPay): Promise<void> {
+ * done; a client matches them by id. NEAR's tool unless another is given. */
+export async function serve(
+  input: Readable,
+  output: Writable,
+  run: RunPay,
+  tool: Tool = PAY_TOOL,
+  server: ServerInfo = NEAR_SERVER,
+): Promise<void> {
   const send = (id: unknown, response: Response): void => {
     output.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...response })}\n`);
   };
@@ -130,7 +163,7 @@ export async function serve(input: Readable, output: Writable, run: RunPay): Pro
       continue;
     }
     const { id, method, params } = message as { id: unknown; method: string; params: unknown };
-    const call = answer(method, params, run).then((response) => {
+    const call = answer(method, params, run, tool, server).then((response) => {
       send(id, response);
       running.delete(call);
     });
