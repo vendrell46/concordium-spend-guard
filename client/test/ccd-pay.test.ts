@@ -22,6 +22,7 @@ import {
   eventType,
   guardConfig,
   heldRequest,
+  TX_EXPIRY_S,
   parseCcdPayInput,
 } from "../src/ccd-pay.ts";
 import { serve } from "../src/mcp.ts";
@@ -280,11 +281,14 @@ test("error codes name the guard's errors as concordium-std numbers them", () =>
 
 function sender(answer: CcdSubmission | Error) {
   const sent: string[] = [];
+  const windows: number[] = [];
   return {
     sent,
+    windows,
     sender: {
-      async pay(parameter: Uint8Array) {
+      async pay(parameter: Uint8Array, expiresInS: number) {
         sent.push(Buffer.from(parameter).toString("hex"));
+        windows.push(expiresInS);
         if (answer instanceof Error) {
           throw answer;
         }
@@ -301,7 +305,7 @@ const TYPICAL_NOW = TYPICAL.expiresAtMs - 600_000;
 test("paid: the guard's event says so, and the bytes sent are the request", async () => {
   const { node } = mockNode({}, TYPICAL_NOW);
   const s = sender({ kind: "final", events: [event("Paid")], tx_hash: HASH });
-  const r = await ccdPay(direct, { guard: GUARD, node, schema, sender: s.sender });
+  const r = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender });
   assert.equal(r.status, "paid");
   assert.equal(r.request_id, "258");
   assert.equal(r.tx_hash, HASH);
@@ -322,7 +326,7 @@ test("paid: the guard's event says so, and the bytes sent are the request", asyn
 
 test("refused: nothing was sent or reserved", async () => {
   const { node } = mockNode({}, TYPICAL_NOW);
-  const r = await ccdPay(direct, { guard: GUARD, node, schema, sender: sender({ kind: "final", events: [event("Refused")], tx_hash: HASH }).sender });
+  const r = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [event("Refused")], tx_hash: HASH }).sender });
   assert.equal(r.status, "refused");
   assert.equal(r.text, `refused (PayeeRevoked): nothing was sent or reserved (request 1)\ntransaction ${HASH}`);
 });
@@ -333,7 +337,7 @@ const HELD_NOW = ABOVE_2_53.expiresAtMs - 600_000;
 test("pending: the payload and its hash, checked against the guard's", async () => {
   const { node } = mockNode({}, HELD_NOW);
   const answer: CcdSubmission = { kind: "final", events: [event("Held, request id above 2^53")], tx_hash: HASH };
-  const r = await ccdPay(held, { guard: GUARD, node, schema, sender: sender(answer).sender });
+  const r = await ccdPay(held, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(answer).sender });
   assert.equal(r.status, "pending");
   assert.equal(r.request_id, "9007199254740993");
   assert.match(r.text, /^pending \(AboveThreshold\): request 9007199254740993 waits for a human\n/);
@@ -342,7 +346,7 @@ test("pending: the payload and its hash, checked against the guard's", async () 
   assert.match(r.text, /viewPending 9007199254740993/);
   assert.doesNotMatch(r.text, /WARNING/);
   // At another guard the same payload has another hash: say so.
-  const other = await ccdPay(held, { guard: { index: 1n, subindex: 8n }, node, schema, sender: sender(answer).sender });
+  const other = await ccdPay(held, { guard: { index: 1n, subindex: 8n }, node, schema, sponsor: ALICE, sender: sender(answer).sender });
   assert.equal(other.status, "pending");
   assert.match(other.text, /WARNING: the guard's hash is not this payload's \([0-9a-f]{64}\)\. Do not approve\./);
 });
@@ -353,6 +357,7 @@ test("rejected: the guard refused to run, nothing changed, and the error is name
     guard: GUARD,
     node,
     schema,
+    sponsor: ALICE,
     sender: sender({ kind: "rejected", code: -3, why: "RejectedReceive", tx_hash: HASH }).sender,
   });
   assert.deepEqual(r, {
@@ -366,6 +371,7 @@ test("rejected: the guard refused to run, nothing changed, and the error is name
     guard: GUARD,
     node,
     schema,
+    sponsor: ALICE,
     sender: sender({ kind: "rejected", code: null, why: "OutOfEnergy", tx_hash: HASH }).sender,
   });
   assert.equal(energy.text, `rejected, nothing changed: OutOfEnergy\ntransaction ${HASH}`);
@@ -382,12 +388,12 @@ test("unknown: nothing final, or events that can't be read, never read as nothin
     { kind: "final", events: [event("Paid, approved")], tx_hash: HASH },
   ];
   for (const c of cases) {
-    const r = await ccdPay(direct, { guard: GUARD, node, schema, sender: sender(c).sender });
+    const r = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(c).sender });
     assert.equal(r.status, "unknown", JSON.stringify(c));
     assert.match(r.text, /The payment may still go through\..*\nDo not pay again before checking\.$/s);
     assert.equal(r.request_id, null);
   }
-  const lost = await ccdPay(direct, { guard: GUARD, node, schema, sender: sender(cases[1]).sender });
+  const lost = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(cases[1]).sender });
   assert.equal(lost.text, "unknown: lost. The payment may still go through.\nDo not pay again before checking.");
 });
 
@@ -401,7 +407,7 @@ test("input the guard would refuse throws before anything is sent", async () => 
     { ...direct, expires_in_s: 604_801 },
   ];
   for (const input of bad) {
-    await assert.rejects(ccdPay(input, { guard: GUARD, node, schema, sender: s.sender }));
+    await assert.rejects(ccdPay(input, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender }));
   }
   assert.deepEqual(s.sent, []);
 });
@@ -428,7 +434,7 @@ function x402Challenge(over: Record<string, unknown> = {}) {
 test("x402: the challenge is checked against the guard's registry, and its hash is the reference", async () => {
   const { node, calls } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
   const s = sender({ kind: "final", events: [event("Refused")], tx_hash: HASH });
-  const r = await ccdPay({ x402: x402Challenge() }, { guard: GUARD, node, schema, sender: s.sender });
+  const r = await ccdPay({ x402: x402Challenge() }, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender });
   assert.equal(r.status, "refused");
   assert.equal(calls.map((c) => c.entrypoint).join(), "view");
   assert.match(r.reference!, /^[0-9a-f]{64}$/);
@@ -446,8 +452,30 @@ test("x402: the challenge is checked against the guard's registry, and its hash 
   const elsewhere = x402Challenge({ extra: { agentRegistry: "<12801,0>", agentTokenId: "5" } });
   const none = sender(new Error("must not be called"));
   await assert.rejects(
-    ccdPay({ x402: elsewhere }, { guard: GUARD, node, schema, sender: none.sender }),
+    ccdPay({ x402: elsewhere }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender }),
     /extra\.agentRegistry "<12801,0>" is not the guard's <12802,0>/,
+  );
+  assert.deepEqual(none.sent, []);
+});
+
+test("the signed pay expires within a minute, or sooner when the challenge's timeout is shorter", async () => {
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const s = sender({ kind: "final", events: [event("Refused")], tx_hash: HASH });
+  await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender });
+  await ccdPay({ x402: x402Challenge() }, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender });
+  await ccdPay({ x402: x402Challenge({ maxTimeoutSeconds: 30 }) }, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender });
+  await ccdPay({ x402: x402Challenge({ maxTimeoutSeconds: 60 }) }, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender });
+  await ccdPay({ x402: x402Challenge({ maxTimeoutSeconds: 61 }) }, { guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender });
+  assert.deepEqual(s.windows, [TX_EXPIRY_S, 60, 30, 60, 60]);
+  assert.equal(TX_EXPIRY_S, 60);
+});
+
+test("x402: a challenge naming another fee payer is refused before anything is signed", async () => {
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const none = sender(new Error("must not be called"));
+  await assert.rejects(
+    ccdPay({ x402: x402Challenge() }, { guard: GUARD, node, schema, sponsor: BOB, sender: none.sender }),
+    /extra\.feePayer "35G8.*" is not our facilitator 3Cn4/,
   );
   assert.deepEqual(none.sent, []);
 });
@@ -456,12 +484,13 @@ test("x402: a paid event with the challenge's reference is paid", async () => {
   // The vectors' Paid event carries [0xab; 32]; a direct payment with that
   // reference stands in for a challenge whose hash it is.
   const { node } = mockNode({}, TYPICAL_NOW);
-  const r = await ccdPay(direct, { guard: GUARD, node, schema, sender: sender({ kind: "final", events: [event("Paid")], tx_hash: HASH }).sender });
+  const r = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [event("Paid")], tx_hash: HASH }).sender });
   assert.equal(r.status, "paid");
   const wrongRef = await ccdPay({ ...direct, reference: "00".repeat(32) }, {
     guard: GUARD,
     node,
     schema,
+    sponsor: ALICE,
     sender: sender({ kind: "final", events: [event("Paid")], tx_hash: HASH }).sender,
   });
   assert.equal(wrongRef.status, "unknown");

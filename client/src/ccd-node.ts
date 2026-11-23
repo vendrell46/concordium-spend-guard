@@ -12,6 +12,7 @@
 
 import {
   AccountAddress,
+  BlockHash,
   ContractAddress,
   ContractEvent,
   ContractName,
@@ -23,17 +24,23 @@ import {
   TransactionEventTag,
   TransactionKindString,
   TransactionHash,
+  TransactionStatusEnum,
   TransactionSummaryType,
 } from "@concordium/web-sdk";
 import type {
   AccountInfo,
   BlockInfo,
+  BlockItemStatus,
   BlockItemSummary,
+  ConsensusStatus,
   ContractContext,
   InvokeContractResult,
+  NextAccountNonce,
 } from "@concordium/web-sdk";
 
 import { CONTRACT } from "./ccd-guard.ts";
+import { MAINNET, TESTNET } from "./ccd-x402.ts";
+import type { ItemStatus, SenderNode } from "./ccd-send.ts";
 
 export interface GuardAddress {
   index: bigint;
@@ -167,6 +174,15 @@ export function submissionOf(
   return { kind: "final", events, tx_hash };
 }
 
+/** The last finalized block's slot time, in ms. */
+async function chainTimeOf(client: Pick<GrpcLike, "getBlockInfo">): Promise<number> {
+  const ms = (await client.getBlockInfo()).blockSlotTime.getTime();
+  if (!Number.isSafeInteger(ms) || ms <= 0) {
+    throw new Error(`the node's block time is not a time: ${ms}`);
+  }
+  return ms;
+}
+
 /** A `GuardNode` over @concordium/web-sdk's `ConcordiumGRPCClient`. */
 export function grpcGuardNode(client: GrpcLike, guard: GuardAddress): GuardNode {
   const contract = contractOf(guard);
@@ -180,13 +196,7 @@ export function grpcGuardNode(client: GrpcLike, guard: GuardAddress): GuardNode 
       });
       return invokedOf(result, guard, entrypoint);
     },
-    async chainTimeMs() {
-      const ms = (await client.getBlockInfo()).blockSlotTime.getTime();
-      if (!Number.isSafeInteger(ms) || ms <= 0) {
-        throw new Error(`the node's block time is not a time: ${ms}`);
-      }
-      return ms;
-    },
+    chainTimeMs: () => chainTimeOf(client),
     async accountMicroCcd(address) {
       const info = await client.getAccountInfo(AccountAddress.fromBase58(address));
       // Not `CcdAmount.toMicroCcd`, which returns a big.js number: compared
@@ -196,6 +206,71 @@ export function grpcGuardNode(client: GrpcLike, guard: GuardAddress): GuardNode 
         throw new Error("the node's account balance is not an amount");
       }
       return micro;
+    },
+  };
+}
+
+export type SenderGrpcLike = {
+  getNextAccountNonce(account: AccountAddress.Type): Promise<NextAccountNonce>;
+  getBlockInfo(): Promise<BlockInfo>;
+  getBlockItemStatus(hash: TransactionHash.Type): Promise<BlockItemStatus>;
+  getConsensusStatus(): Promise<ConsensusStatus>;
+};
+
+/** Which chain a genesis block hash is, by the first 32 hex digits that
+ * CAIP-2 uses as Concordium's network id (`ccd:<those digits>`). Anything
+ * but testnet or mainnet is a local or private chain. */
+export function chainOf(genesisHex: string): "mainnet" | "testnet" | "other" {
+  const id = `ccd:${genesisHex.slice(0, 32)}`;
+  return id === MAINNET ? "mainnet" : id === TESTNET ? "testnet" : "other";
+}
+
+/** The node's genesis block hash, in hex. */
+export async function genesisHash(client: Pick<SenderGrpcLike, "getConsensusStatus">): Promise<string> {
+  const genesis = (await client.getConsensusStatus()).genesisBlock;
+  const hex = BlockHash.toHexString(genesis);
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    throw new Error("the node's genesis block is not a hash");
+  }
+  return hex;
+}
+
+/** A transaction's status, as the sender reads it. A hash the node doesn't
+ * know comes back from the SDK as an error with code NOT_FOUND. */
+export function itemStatusOf(status: BlockItemStatus): ItemStatus {
+  switch (status.status) {
+    case TransactionStatusEnum.Received:
+    case TransactionStatusEnum.Committed:
+      return { kind: "pending" };
+    case TransactionStatusEnum.Finalized:
+      // `Upward`: null when the node sent a kind this SDK doesn't know.
+      return { kind: "finalized", summary: (status.outcome.summary ?? null) as BlockItemSummary | null };
+    default:
+      throw new Error(`a status unknown to this SDK: ${String((status as { status: unknown }).status)}`);
+  }
+}
+
+/** A `SenderNode` over @concordium/web-sdk's `ConcordiumGRPCClient`. */
+export function grpcSenderNode(client: SenderGrpcLike): SenderNode {
+  return {
+    async nextNonce(account) {
+      const next = await client.getNextAccountNonce(AccountAddress.fromBase58(account));
+      const nonce = next.nonce?.value;
+      if (typeof nonce !== "bigint" || nonce < 1n || typeof next.allFinal !== "boolean") {
+        throw new Error("the node's next nonce is not a nonce");
+      }
+      return { nonce, allFinal: next.allFinal };
+    },
+    chainTimeMs: () => chainTimeOf(client),
+    async status(txHash) {
+      try {
+        return itemStatusOf(await client.getBlockItemStatus(TransactionHash.fromHexString(txHash)));
+      } catch (e) {
+        if ((e as { code?: unknown }).code === "NOT_FOUND") {
+          return { kind: "absent" };
+        }
+        throw e;
+      }
     },
   };
 }

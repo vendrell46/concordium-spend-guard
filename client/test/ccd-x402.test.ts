@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { AccountAddress } from "@concordium/web-sdk";
+
 import { MAX_EXPIRY_MS } from "../src/ccd-guard.ts";
 import {
   MAINNET,
@@ -13,6 +15,13 @@ import {
 } from "../src/ccd-x402.ts";
 
 const ALICE = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
+
+/** An address of the same account: the first 29 bytes kept. */
+function alias(address: string, last: number): string {
+  const bytes = Buffer.from(AccountAddress.fromBase58(address).decodedAddress);
+  bytes[31] = last;
+  return AccountAddress.fromBuffer(bytes).address;
+}
 const BOB = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
 const REGISTRY = { index: 12802n, subindex: 0n };
 const NOW = 1_795_000_000_000;
@@ -88,30 +97,30 @@ test("the reference is sha256 of the domain and the canonical payment, computed 
   const c = challenge();
   const ref = challengeReference(2, c.resource, accepted());
   assert.equal(Buffer.from(ref).toString("hex"), "304305279fc1ab2527d083a2cd8e9c2b31917ee8c87d5a1ecde0062668d6bc15");
-  const from = requestFromChallenge(c, REGISTRY, NOW);
+  const from = requestFromChallenge(c, REGISTRY, NOW, ALICE);
   assert.equal(from.reference, "304305279fc1ab2527d083a2cd8e9c2b31917ee8c87d5a1ecde0062668d6bc15");
   assert.deepEqual(Buffer.from(from.request.reference).toString("hex"), from.reference);
 });
 
 test("a challenge edited on the way gives another reference", () => {
-  const base = requestFromChallenge(challenge(), REGISTRY, NOW).reference;
+  const base = requestFromChallenge(challenge(), REGISTRY, NOW, ALICE).reference;
   const edits: Record<string, unknown>[] = [
     challenge([accepted({ amount: "1500001" })]),
     challenge([accepted({ payTo: ALICE })]),
     challenge([accepted({ maxTimeoutSeconds: 61 })]),
-    challenge([accepted({ extra: { feePayer: BOB, agentRegistry: "<12802,0>", agentTokenId: "5" } })]),
+    challenge([accepted({ extra: { agentRegistry: "<12802,0>", agentTokenId: "5" } })]),
     { ...challenge(), resource: { url: "https://api.example.test/other" } },
   ];
   for (const c of edits) {
-    assert.notEqual(requestFromChallenge(c, REGISTRY, NOW).reference, base);
+    assert.notEqual(requestFromChallenge(c, REGISTRY, NOW, ALICE).reference, base);
   }
   // The key order the server wrote doesn't matter; `error` isn't hashed.
   const reordered = { accepts: [accepted()], resource: challenge().resource, x402Version: 2 };
-  assert.equal(requestFromChallenge(reordered, REGISTRY, NOW).reference, base);
+  assert.equal(requestFromChallenge(reordered, REGISTRY, NOW, ALICE).reference, base);
 });
 
 test("a challenge becomes the guard's request, expiring with the challenge", () => {
-  const { request, accepted: chosen } = requestFromChallenge(challenge(), REGISTRY, NOW);
+  const { request, accepted: chosen } = requestFromChallenge(challenge(), REGISTRY, NOW, ALICE);
   assert.equal(request.payeeAgent, "5");
   assert.equal(request.payTo, BOB);
   assert.equal(request.amountMicroCcd, "1500000");
@@ -122,7 +131,7 @@ test("a challenge becomes the guard's request, expiring with the challenge", () 
 test("the first entry the guard can pay is taken, and the others are skipped with a reason", () => {
   const usable = accepted({ amount: "7" });
   const c = challenge([accepted({ network: MAINNET }), accepted({ asset: "EURR" }), usable, accepted({ amount: "8" })]);
-  const from = requestFromChallenge(c, REGISTRY, NOW);
+  const from = requestFromChallenge(c, REGISTRY, NOW, ALICE);
   assert.equal(from.request.amountMicroCcd, "7");
   assert.equal(from.reference, Buffer.from(challengeReference(2, c.resource, usable)).toString("hex"));
 });
@@ -150,16 +159,34 @@ const refusals: [string, unknown, RegExp][] = [
   ["an agent with a leading zero", accepted({ extra: { agentRegistry: "<12802,0>", agentTokenId: "05" } }), /agentTokenId is not a decimal/],
   ["an agent past u64", accepted({ extra: { agentRegistry: "<12802,0>", agentTokenId: "18446744073709551616" } }), /agentTokenId does not fit/],
   ["not an object", "exact", /not an object/],
+  // Only our facilitator may sponsor our agent's pay, so a challenge naming
+  // another fee payer is refused before anything is signed.
+  ["another fee payer", accepted({ extra: { feePayer: BOB, agentRegistry: "<12802,0>", agentTokenId: "5" } }), /extra\.feePayer "3Cn4.*" is not our facilitator 35G8/],
+  ["an alias of our facilitator", accepted({ extra: { feePayer: alias(ALICE, 9), agentRegistry: "<12802,0>", agentTokenId: "5" } }), /is not our facilitator/],
+  ["a fee payer that isn't a string", accepted({ extra: { feePayer: 5, agentRegistry: "<12802,0>", agentTokenId: "5" } }), /extra\.feePayer "5" is not our facilitator/],
+  ["a null fee payer", accepted({ extra: { feePayer: null, agentRegistry: "<12802,0>", agentTokenId: "5" } }), /extra\.feePayer "null" is not our facilitator/],
 ];
 for (const [name, entry, why] of refusals) {
   test(`refused, nothing sent: ${name}`, () => {
-    assert.throws(() => requestFromChallenge(challenge([entry]), REGISTRY, NOW), (e: Error) => {
+    assert.throws(() => requestFromChallenge(challenge([entry]), REGISTRY, NOW, ALICE), (e: Error) => {
       assert.match(e.message, /^the guard can't pay this challenge: accepts\[0\]: /);
       assert.match(e.message, why);
       return true;
     });
   });
 }
+
+test("a challenge may name our facilitator as fee payer, or no fee payer", () => {
+  const named = requestFromChallenge(challenge(), REGISTRY, NOW, ALICE);
+  const unnamed = requestFromChallenge(challenge([accepted({ extra: { agentRegistry: "<12802,0>", agentTokenId: "5" } })]), REGISTRY, NOW, ALICE);
+  assert.equal(named.request.payTo, BOB);
+  assert.equal(unnamed.request.payTo, BOB);
+  // The same challenge, for a tool whose facilitator is BOB, is refused.
+  assert.throws(() => requestFromChallenge(challenge(), REGISTRY, NOW, BOB), /extra\.feePayer "35G8.*" is not our facilitator 3Cn4/);
+  // A refused entry doesn't stop a later one the guard can pay.
+  const second = challenge([accepted({ extra: { feePayer: BOB, agentRegistry: "<12802,0>", agentTokenId: "5" } }), accepted({ amount: "7" })]);
+  assert.equal(requestFromChallenge(second, REGISTRY, NOW, ALICE).request.amountMicroCcd, "7");
+});
 
 test("the largest token id and timeout are accepted", () => {
   const c = challenge([
@@ -169,25 +196,25 @@ test("the largest token id and timeout are accepted", () => {
       extra: { agentRegistry: "<12802,0>", agentTokenId: "18446744073709551615" },
     }),
   ]);
-  const { request } = requestFromChallenge(c, REGISTRY, NOW);
+  const { request } = requestFromChallenge(c, REGISTRY, NOW, ALICE);
   assert.equal(request.expiresAtMs, NOW + MAX_EXPIRY_MS);
   assert.equal(request.payeeAgent, "18446744073709551615");
   assert.equal(request.amountMicroCcd, "18446744073709551615");
   const zero = challenge([accepted({ extra: { agentRegistry: "<12802,0>", agentTokenId: "0" } })]);
-  assert.equal(requestFromChallenge(zero, REGISTRY, NOW).request.payeeAgent, "0");
+  assert.equal(requestFromChallenge(zero, REGISTRY, NOW, ALICE).request.payeeAgent, "0");
 });
 
 test("a challenge that isn't one is refused", () => {
-  assert.throws(() => requestFromChallenge([], REGISTRY, NOW), /must be an object/);
-  assert.throws(() => requestFromChallenge({ ...challenge(), x402Version: 1 }, REGISTRY, NOW), /only x402 version 2/);
-  assert.throws(() => requestFromChallenge({ ...challenge(), resource: "x" }, REGISTRY, NOW), /no resource url/);
-  assert.throws(() => requestFromChallenge({ ...challenge(), resource: { url: 1 } }, REGISTRY, NOW), /no resource url/);
-  assert.throws(() => requestFromChallenge(challenge([]), REGISTRY, NOW), /accepts nothing/);
-  assert.throws(() => requestFromChallenge({ ...challenge(), accepts: {} }, REGISTRY, NOW), /accepts nothing/);
+  assert.throws(() => requestFromChallenge([], REGISTRY, NOW, ALICE), /must be an object/);
+  assert.throws(() => requestFromChallenge({ ...challenge(), x402Version: 1 }, REGISTRY, NOW, ALICE), /only x402 version 2/);
+  assert.throws(() => requestFromChallenge({ ...challenge(), resource: "x" }, REGISTRY, NOW, ALICE), /no resource url/);
+  assert.throws(() => requestFromChallenge({ ...challenge(), resource: { url: 1 } }, REGISTRY, NOW, ALICE), /no resource url/);
+  assert.throws(() => requestFromChallenge(challenge([]), REGISTRY, NOW, ALICE), /accepts nothing/);
+  assert.throws(() => requestFromChallenge({ ...challenge(), accepts: {} }, REGISTRY, NOW, ALICE), /accepts nothing/);
   const both = challenge([accepted({ network: MAINNET }), accepted({ asset: "EURR" })]);
-  assert.throws(() => requestFromChallenge(both, REGISTRY, NOW), /accepts\[0\]: mainnet.*; accepts\[1\]: asset/);
+  assert.throws(() => requestFromChallenge(both, REGISTRY, NOW, ALICE), /accepts\[0\]: mainnet.*; accepts\[1\]: asset/);
   const surrogate = { ...challenge(), resource: { url: "https://x.test", description: "\ud800" } };
-  assert.throws(() => requestFromChallenge(surrogate, REGISTRY, NOW), /lone surrogate/);
+  assert.throws(() => requestFromChallenge(surrogate, REGISTRY, NOW, ALICE), /lone surrogate/);
 });
 
 test("registries are written as Concordium writes a contract address", () => {

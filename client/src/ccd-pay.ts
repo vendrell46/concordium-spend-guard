@@ -30,6 +30,10 @@ import {
 
 export const CCD_DECIMALS = 6;
 export const DEFAULT_EXPIRES_IN_S = 600;
+/** How long a signed `pay` may wait to be included, from chain time. It
+ * bounds how long a facilitator could sit on it: past this, it can never
+ * run. An x402 challenge's `maxTimeoutSeconds` shortens it. */
+export const TX_EXPIRY_S = 60;
 
 /** Every number in an SDK answer is a bigint and its objects have no
  * prototype; these come back as plain objects. */
@@ -420,9 +424,11 @@ export function parseCcdPayInput(value: unknown): CcdPayInput {
 }
 
 export interface CcdSender {
-  /** Submits the guard's `pay` with these parameter bytes, from the agent's
-   * account, and waits for finalization. */
-  pay(parameter: Uint8Array): Promise<CcdSubmission>;
+  /** The guard's `pay` with these parameter bytes, signed by the agent's
+   * account, sponsored by our facilitator, and read back from our own node
+   * once final (ccd-send.ts). The transaction expires `expiresInS` after
+   * chain time. */
+  pay(parameter: Uint8Array, expiresInS: number): Promise<CcdSubmission>;
 }
 
 export type CcdPayStatus = "paid" | "refused" | "pending" | "rejected" | "unknown";
@@ -545,25 +551,27 @@ export function directRequest(input: DirectInput, nowMs: number): PayRequest {
  * as a report, because by then the payment may have happened. */
 export async function ccdPay(
   input: CcdPayInput,
-  deps: { guard: GuardAddress; node: GuardNode; schema: Buffer; sender: CcdSender },
+  deps: { guard: GuardAddress; node: GuardNode; schema: Buffer; sender: CcdSender; sponsor: string },
 ): Promise<CcdPayReport> {
-  const { guard, node, schema, sender } = deps;
+  const { guard, node, schema, sender, sponsor } = deps;
   // Chain time, not this machine's: the guard checks expiry against it.
   const now = await node.chainTimeMs();
   let request: PayRequest;
   let reference: string | null = null;
+  let expiresInS = TX_EXPIRY_S;
   if ("x402" in input) {
     const config = await guardConfig(node, schema);
-    const from = requestFromChallenge(input.x402, config.registry, now);
+    const from = requestFromChallenge(input.x402, config.registry, now, sponsor);
     request = from.request;
     reference = from.reference;
+    expiresInS = Math.min(TX_EXPIRY_S, from.accepted.maxTimeoutSeconds as number);
   } else {
     request = directRequest(input, now);
   }
   const json = payJson(request, now);
   const parameter = encodeParameter(schema, "pay", json);
 
-  const sent = await sender.pay(parameter);
+  const sent = await sender.pay(parameter, expiresInS);
   switch (sent.kind) {
     case "rejected": {
       const name = errorName(sent.code);

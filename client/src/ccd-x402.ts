@@ -86,8 +86,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Why the guard can't answer these requirements, or null if it can. */
-function unusable(entry: unknown, registry: string): string | null {
+/** Why the guard can't answer these requirements, or null if it can.
+ * `sponsor` is our facilitator's account: a challenge may name it as
+ * `extra.feePayer`, or name no fee payer, but never another one. Any other
+ * sponsor holding our agent's signed `pay` could submit it whenever it
+ * liked, inside the transaction's expiry. */
+function unusable(entry: unknown, registry: string, sponsor: string): string | null {
   if (!isObject(entry)) {
     return "not an object";
   }
@@ -131,6 +135,9 @@ function unusable(entry: unknown, registry: string): string | null {
   if (!isObject(extra)) {
     return "no extra: the payee isn't named in a registry";
   }
+  if (extra.feePayer !== undefined && extra.feePayer !== sponsor) {
+    return `extra.feePayer ${printable(String(extra.feePayer))} is not our facilitator ${sponsor}`;
+  }
   if (extra.agentRegistry !== registry) {
     return `extra.agentRegistry ${printable(String(extra.agentRegistry))} is not the guard's ${registry}`;
   }
@@ -149,11 +156,13 @@ function unusable(entry: unknown, registry: string): string | null {
 /** The first of the challenge's `accepts` the guard can pay, as a request.
  * It expires with the challenge: a payment held for a human past
  * `maxTimeoutSeconds` can no longer buy the resource, so it must not be
- * payable later. `nowMs` is chain time. */
+ * payable later. `nowMs` is chain time; `sponsor` is our facilitator's
+ * account, the only fee payer a challenge may name. */
 export function requestFromChallenge(
   challenge: unknown,
   guardRegistry: { index: bigint; subindex: bigint },
   nowMs: number,
+  sponsor: string,
 ): FromChallenge {
   if (!isObject(challenge)) {
     throw new Error("the x402 challenge must be an object");
@@ -171,7 +180,7 @@ export function requestFromChallenge(
   const registry = registryJson(guardRegistry);
   const reasons: string[] = [];
   for (const [i, entry] of accepts.entries()) {
-    const why = unusable(entry, registry);
+    const why = unusable(entry, registry, sponsor);
     if (why !== null) {
       reasons.push(`accepts[${i}]: ${why}`);
       continue;

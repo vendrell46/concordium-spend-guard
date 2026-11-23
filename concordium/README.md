@@ -101,7 +101,40 @@ It refuses to start unless the guard's agent is this account exactly and the acc
 
 **The agent's signed `pay`** ([`client/src/ccd-sign.ts`](../client/src/ccd-sign.ts)). The agent signs the guard's `pay` as a V1 sponsored transaction that names our facilitator as sponsor and leaves its signature slot empty, as x402's `exact` clients do with a transfer. The agent's process never holds the sponsor's key, since the sponsor holds CCD and a key in the agent's process could spend it. So every guarded payment, x402 or not, goes through our facilitator. Before it signs, `checkSignedPay` checks the transaction: one call of the guard's `pay` from the guard's agent, no CCD attached, our account as the only sponsor (never the sender's own account or an alias of it), signed by the sender only, expiring within the window, and at most 5,000 NRG (the costliest `pay` on the test chain used 2,534). The dry run and the sender's signature against its on-chain keys come next. SDK 12.0.2 writes the sponsor as `header.sponsor.account` and leaves `signatures.sponsor` out; the x402 spec's example has `sponsor.address` and an empty `signatures.sponsor`.
 
-**x402** ([`client/src/ccd-x402.ts`](../client/src/ccd-x402.ts)). Our extension of the `exact` scheme names the payee's agent in the requirements: `extra.agentRegistry` (`"<12802,0>"`) and `extra.agentTokenId` (decimal). The tool takes the first entry it can pay (scheme `exact`, testnet, CCD, the guard's own registry) and refuses mainnet. The payment expires with the challenge (`maxTimeoutSeconds`), so a payment held for a human can't be approved after the resource is gone. Its `reference` is `sha256("concordium-spend-guard/x402/v1" ‖ JCS({x402Version, resource, accepted}))`: the payment payload without its signed transaction, so a facilitator can recompute it from what it is sent, and an edited challenge gives another reference.
+**x402** ([`client/src/ccd-x402.ts`](../client/src/ccd-x402.ts)). Our extension of the `exact` scheme names the payee's agent in the requirements: `extra.agentRegistry` (`"<12802,0>"`) and `extra.agentTokenId` (decimal). The tool takes the first entry it can pay (scheme `exact`, testnet, CCD, the guard's own registry) and refuses mainnet. The payment expires with the challenge (`maxTimeoutSeconds`), so a payment held for a human can't be approved after the resource is gone. Its `reference` is `sha256("concordium-spend-guard/x402/v1" ‖ JCS({x402Version, resource, accepted}))`: the payment payload without its signed transaction, so a facilitator can recompute it from what it is sent, and an edited challenge gives another reference. A challenge may name our facilitator as `extra.feePayer`, or name none; an entry naming any other fee payer (an alias of ours included) is refused before anything is signed, since any sponsor holding our agent's signed `pay` could submit it whenever it liked before it expires.
+
+**The sender** ([`client/src/ccd-send.ts`](../client/src/ccd-send.ts)) takes one payment at a time:
+
+1. **The agent's next nonce, from our node.** If an earlier transaction of the agent isn't final yet, nothing is signed: that is usually a payment that came back `unknown`, and paying again now could pay twice. Concordium's nonces then do the rest: two transactions with one nonce can't both run.
+2. **`signPay`**, sponsored by our configured facilitator, expiring 60 seconds after chain time (sooner when an x402 challenge's `maxTimeoutSeconds` is shorter). That bounds how long a facilitator can sit on it.
+3. **The hand-over:** `POST <facilitator>/sponsor` with the signed transaction. `200` carries back the co-signed transaction the facilitator submitted; `409` says why it won't sponsor it, and nothing was submitted (without the sponsor's signature it can't run). Anything else, or no answer within 30 seconds, is `unknown`: the facilitator holds our signed `pay`.
+4. **The co-signed transaction is checked here:** the same sign digest as ours (so the same header, sponsor and payload), our signatures exactly, and a sponsor signature. **Its hash is computed here.** The hash covers both signatures, so another sponsor key gives another transaction; it is never taken from the facilitator.
+5. **The finalized summary, read from our own node by that hash,** once a second until the transaction's expiry plus 30 seconds on this machine's clock (chain time trails it, so that is later than the expiry). The summary must be under our hash and from our agent. Past the deadline, the payment is `unknown`, with the hash to check.
+
+From step 3 on, nothing throws: every failure is an answer, because the payment may have happened. Three things in SDK 12.0.2 matter here: `Transaction.sponsor` adds the signature to the object it is given (so a facilitator co-signs a copy), `Transaction.finalize` accepts a sponsored transaction with no sponsor signature (so step 4 checks for one), and a hash the node doesn't know comes back as a `NOT_FOUND` error.
+
+**x402 settles through the tool, not the resource server.** The tool hands every payment to our facilitator itself and reads the outcome, because the model needs its answer (paid, refused, or held for a human), which a hand-over to the resource server can't give. The report carries the x402 reference and the transaction hash; a resource server checks settlement on chain, as a guard `Paid` event to its `payTo`, for its `amount`, with the challenge's reference. The facilitator's x402 side (`/verify` by that hash) is the next step.
+
+**Our facilitator's `/sponsor`** ([`client/src/ccd-facilitator.ts`](../client/src/ccd-facilitator.ts); the HTTP service around it is next). It runs in its own process, with the sponsor's key and none of the agent's. For each signed `pay` it does four things:
+
+1. `checkSignedPay`, against its own chain time. It allows an expiry up to 90 s ahead: the sender's 60 s, plus 30 s because the agent read chain time from its own node, which may be a block or two ahead of ours.
+2. A dry run of exactly that call, as the agent. The guard must run it and decide: paid, refused or held. Refused and held requests are sponsored too, so every request leaves its event on chain. A call the guard won't run at all (paused, expired, not the agent) would only spend our fee, so it isn't sponsored.
+3. The agent's signature, checked against its keys on chain.
+4. Our signature, then the submission. The answer is the co-signed transaction, which the sender hashes itself.
+
+A refusal means we signed and submitted nothing. A submission that fails after co-signing is an error (502), because we can't say what happened.
+
+**`csg-pay-mcp`** ([`client/bin/csg-pay-mcp.ts`](../client/bin/csg-pay-mcp.ts), with its checks in [`client/src/ccd-main.ts`](../client/src/ccd-main.ts)) serves the tool over stdio. It reads its settings from the environment and drops the key from it:
+
+| Variable | |
+| --- | --- |
+| `CSG_NODE` | `host:port` of our node's gRPC API; TLS unless it is on this machine (`CSG_NODE_TLS=0` is refused for a remote node) |
+| `CSG_GUARD` | the guard, `<index,subindex>` |
+| `CSG_AGENT`, `CSG_AGENT_KEY` | the agent's account, and its ed25519 key in hex |
+| `CSG_SPONSOR`, `CSG_FACILITATOR_URL` | our facilitator's account, and its URL (https, or http on this machine; no credentials in it) |
+| `CSG_AGENT_DUST_MICROCCD` | optional: CCD dust someone else sent the agent, which shouldn't stop the tool |
+
+It refuses to start on mainnet (by the node's genesis block, whose first 32 hex digits are Concordium's CAIP-2 network id), unless the account is the guard's agent and holds no CCD, and when the facilitator's account is the guard's owner or approver. A local chain is neither mainnet nor testnet, so the local-node demo runs.
 
 ## Running the tests
 
@@ -123,4 +156,5 @@ The module isn't byte-identical across machines (macOS and Linux built different
 ## Not done yet
 
 - The testnet deploy, which needs Carlos's testnet account.
-- The `pay` tool's sender (the nonce, handing the signed `pay` to the facilitator, reading the finalized summary from our own node) and its `bin/` entry; the facilitator's service (the dry run, the sender's signature against its on-chain keys, sponsoring and submitting). The tool's logic, the node adapter, the challenge mapping, the agent's signed `pay` and the facilitator's structural check are done (see above).
+- The facilitator's HTTP service around `sponsorPay` (`/sponsor`, 200 or 409), with a sponsorship budget per hour so a leaked agent key can't spend the sponsor's CCD on fees for refused requests, and x402's `/verify` by transaction hash. Done: the tool's side (its logic, the node adapter, the challenge mapping, the signed `pay`, the sender, `csg-pay-mcp`) and the facilitator's checks (`checkSignedPay`, `sponsorPay`).
+- On testnet, check that a summary's `sender` is the address the transaction was sent from, as the sender assumes (if the node wrote the canonical address instead, an agent configured under an alias would read every payment as `unknown`; the guard already refuses such an agent).
