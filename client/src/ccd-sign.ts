@@ -13,6 +13,7 @@
 import {
   AccountAddress,
   AccountTransactionType,
+  AccountTransactionV1,
   CcdAmount,
   ContractAddress,
   Energy,
@@ -55,6 +56,14 @@ export function sameAccount(a: string, b: string): boolean {
   return Buffer.from(x.subarray(0, 29)).equals(Buffer.from(y.subarray(0, 29)));
 }
 
+/** The sign digest both signatures cover: the header (the sponsor named in
+ * it, the nonce, the expiry) and the payload. */
+export function signDigest(signable: ReturnType<typeof Transaction.signableFromJSON>): string {
+  return Buffer.from(
+    AccountTransactionV1.signDigest(Transaction.preFinalized(signable as never) as AccountTransactionV1.Unsigned),
+  ).toString("hex");
+}
+
 /** The signed transaction, as JSON for the facilitator. */
 export async function signPay(tx: PayTx, signer: AccountSigner): Promise<string> {
   accountJson(tx.agent, "agent");
@@ -94,6 +103,8 @@ export interface CheckedPay {
   parameter: Uint8Array;
   nonce: bigint;
   expiryS: bigint;
+  /** The energy it may use, which the sponsor pays for. */
+  energy: bigint;
   signable: ReturnType<typeof Transaction.signableFromJSON>;
 }
 
@@ -166,6 +177,7 @@ export function checkSignedPay(json: string, expected: Expected): CheckedPay {
     parameter: Parameter.toBuffer(update.message),
     nonce: header.nonce.value,
     expiryS,
+    energy: header.executionEnergyAmount.value,
     signable,
   };
 }

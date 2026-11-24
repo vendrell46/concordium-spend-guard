@@ -24,7 +24,7 @@ import {
   TransactionSummaryType,
 } from "@concordium/web-sdk";
 
-import { chainOf, genesisHash, grpcGuardNode, grpcSenderNode, invokedOf, itemStatusOf, submissionOf } from "../src/ccd-node.ts";
+import { chainOf, genesisHash, grpcFacilitatorNode, grpcGuardNode, grpcSenderNode, invokedOf, itemStatusOf, submissionOf } from "../src/ccd-node.ts";
 
 const GUARD = { index: 1n, subindex: 7n };
 const GUARD_ADDR = ContractAddress.create(1n, 7n);
@@ -275,4 +275,39 @@ test("a transaction's status: waiting, final with its summary, or absent when th
   await assert.rejects(s({ status: "lost" }).status(HASH), /a status unknown to this SDK: lost/);
   assert.deepEqual(new Set(asked), new Set([HASH]));
   assert.equal(itemStatusOf({ status: TransactionStatusEnum.Received }).kind, "pending");
+});
+
+test("the facilitator's node: keys by account, the submission under our own hash, and statuses", async () => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { Transaction, buildBasicAccountSigner } = await import("@concordium/web-sdk");
+  const { signPay } = await import("../src/ccd-sign.ts");
+  const signer = () =>
+    buildBasicAccountSigner(Buffer.from(generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" }).d!, "base64url").toString("hex"));
+  const SPONSOR = AccountAddress.fromBuffer(Buffer.alloc(32, 9)).address;
+  const signed = await signPay({ guard: GUARD, agent: ALICE, sponsor: SPONSOR, nonce: 1n, expiryS: 100n, parameter: Uint8Array.from([1]) }, signer());
+  const cosigned = await Transaction.sponsor(Transaction.fromJSONString(signed, Transaction.signableFromJSON) as never, signer());
+  const tx = Transaction.finalize(cosigned);
+  const ours = Buffer.from(Transaction.getAccountTransactionHash(tx)).toString("hex");
+
+  const asked: string[] = [];
+  const sent: unknown[] = [];
+  const f = (theirs: string) =>
+    grpcFacilitatorNode(
+      {
+        getAccountInfo: async (a: AccountAddress.Type) => (asked.push(a.address), { accountAddress: a }),
+        sendTransaction: async (t: unknown) => (sent.push(t), TransactionHash.fromHexString(theirs)),
+        getBlockItemStatus: async () => {
+          throw Object.assign(new Error("not found"), { code: "NOT_FOUND" });
+        },
+        getBlockInfo: async () => ({ blockSlotTime: new Date(1_795_000_000_000) }),
+      } as never,
+      GUARD,
+    );
+  assert.equal(await f(ours).submit(tx), ours);
+  assert.equal(sent[0], tx);
+  await assert.rejects(f("cd".repeat(32)).submit(tx), /the node took it under another hash, cdcd/);
+  await f(ours).accountInfo(ALICE);
+  assert.deepEqual(asked, [ALICE]);
+  assert.deepEqual(await f(ours).status(HASH), { kind: "absent" });
+  assert.equal(await f(ours).guard.chainTimeMs(), 1_795_000_000_000);
 });

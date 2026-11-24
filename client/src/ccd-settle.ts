@@ -1,0 +1,349 @@
+// Our facilitator's x402 `/verify` and `/settle` for guarded payments, by
+// transaction hash. A guarded payment is already on chain when the resource
+// server sees it: the agent's `pay` tool had it sponsored and read the
+// outcome (payment path A). So the PaymentPayload's `payload` is the
+// transaction's hash, `{ "txHash": "<64 hex>" }`, and the facilitator
+// vouches for what that transaction did:
+//
+// - it is final on our node, an update of our guard that ran `pay` (paid
+//   on its own) or `approve` (paid when a human approved a held request),
+//   and nothing else ran in the guard;
+// - the guard logged exactly one `Paid`, with the mode that entrypoint
+//   pays in, and otherwise only the expiries a full queue pruned first;
+// - CCD left the guard once: to `payTo`, for `amount`, the account the
+//   `Paid` names;
+// - the `Paid` names the requirements' agent, `payTo` and `amount`, and the
+//   reference the `pay` tool computed from this challenge (ccd-x402.ts), so
+//   a payment for another price, payee or resource doesn't count.
+//
+// `/verify` is read-only, as x402 requires. `/settle` checks the same and
+// then records the hash, once: a payment buys one settlement, so the same
+// hash presented again (or by a second resource server with the same
+// requirements) is refused. The record outlives a restart only with a file
+// (`fileStore`).
+
+import { appendFile, readFile } from "node:fs/promises";
+
+import {
+  AccountAddress,
+  ContractAddress,
+  ReceiveName,
+  TransactionEventTag,
+  TransactionHash,
+  TransactionKindString,
+  TransactionSummaryType,
+} from "@concordium/web-sdk";
+import type { BlockItemSummary } from "@concordium/web-sdk";
+
+import { CONTRACT, u64 } from "./ccd-guard.ts";
+import type { GuardAddress } from "./ccd-node.ts";
+import { submissionOf } from "./ccd-node.ts";
+import { type GuardEvent, decodeEvent } from "./ccd-pay.ts";
+import type { ItemStatus } from "./ccd-send.ts";
+import { canonicalJson, challengeReference, registryJson, requirementsProblem } from "./ccd-x402.ts";
+import { plain } from "./display.ts";
+
+export type Paid = Extract<GuardEvent, { kind: "Paid" }>;
+
+/** What a finalized transaction paid through the guard. */
+export interface GuardPayment {
+  entrypoint: "pay" | "approve";
+  paid: Paid;
+}
+
+const MODE: Record<GuardPayment["entrypoint"], string> = { pay: "Autonomous", approve: "Approved" };
+
+/** The one payment a finalized transaction made through the guard, read
+ * exactly. Throws, saying why, for anything else. `types` is the schema's
+ * event type (`eventType`). */
+export function guardPaymentOf(summary: BlockItemSummary, guard: GuardAddress, types: Uint8Array): GuardPayment {
+  if (summary.type !== TransactionSummaryType.AccountTransaction) {
+    throw new Error(`not an account transaction: ${summary.type}`);
+  }
+  if (summary.transactionType === TransactionKindString.Failed) {
+    throw new Error("the transaction failed, so nothing moved");
+  }
+  if (summary.transactionType !== TransactionKindString.Update) {
+    throw new Error(`not a contract update: ${summary.transactionType}`);
+  }
+  const contract = ContractAddress.create(guard.index, guard.subindex);
+  // Which entrypoint ran; submissionOf then checks it ran exactly once.
+  const ran = summary.events.find(
+    (e) => e !== null && e.tag === TransactionEventTag.Updated && ContractAddress.equals(e.address, contract),
+  ) as { receiveName: ReceiveName.Type } | undefined;
+  if (ran === undefined) {
+    throw new Error("the guard didn't run");
+  }
+  const name = ran.receiveName.value;
+  const entrypoint = name === `${CONTRACT}.pay` ? "pay" : name === `${CONTRACT}.approve` ? "approve" : null;
+  if (entrypoint === null) {
+    throw new Error(`the guard ran ${plain(name)}, which doesn't pay`);
+  }
+  const submission = submissionOf(summary, guard, entrypoint);
+  if (submission.kind !== "final") {
+    throw new Error(submission.why);
+  }
+
+  const events = submission.events.map((e) => decodeEvent(types, e));
+  const paid = events.filter((e): e is Paid => e.kind === "Paid");
+  const rest = events.filter((e) => e.kind !== "Paid" && e.kind !== "Expired");
+  if (paid.length !== 1 || rest.length !== 0) {
+    const names = events.map((e) => (e.kind === "Other" ? e.name : e.kind)).join(", ");
+    throw new Error(`the guard logged ${names || "nothing"}, not one payment`);
+  }
+  const p = paid[0];
+  if (entrypoint === "approve" && events.length !== 1) {
+    throw new Error("approve logged more than its payment");
+  }
+  if (events.some((e) => e.kind === "Expired" && e.requestId === p.requestId)) {
+    throw new Error(`request ${p.requestId} both paid and expired`);
+  }
+  if (p.mode !== MODE[entrypoint]) {
+    throw new Error(`${entrypoint} paid as ${p.mode}`);
+  }
+
+  // What actually moved. Paid is logged after the transfer, and a failed
+  // transfer reverts the whole transaction, but the facilitator vouches for
+  // money, so it reads the transfer itself.
+  const out = summary.events.filter(
+    (e) =>
+      e !== null &&
+      ((e.tag === TransactionEventTag.Transferred && ContractAddress.equals(e.from, contract)) ||
+        (e.tag === TransactionEventTag.Updated &&
+          !ContractAddress.equals(e.address, contract) &&
+          e.amount.microCcdAmount !== 0n)),
+  );
+  const payee = AccountAddress.fromBase58(p.payTo);
+  if (
+    out.length !== 1 ||
+    out[0]!.tag !== TransactionEventTag.Transferred ||
+    !AccountAddress.equals(out[0]!.to, payee) ||
+    out[0]!.amount.microCcdAmount !== p.amount
+  ) {
+    throw new Error("the CCD that left the guard isn't exactly the payment it logged");
+  }
+  return { entrypoint, paid: p };
+}
+
+// ---- x402 -----------------------------------------------------------------
+
+export type VerifyResponse =
+  | { isValid: true; payer: string }
+  | { isValid: false; invalidReason: string; invalidMessage: string; payer?: string };
+
+export type SettleResponse =
+  | { success: true; payer: string; transaction: string; network: string }
+  | { success: false; errorReason: string; errorMessage: string; transaction: string; network: string; payer?: string };
+
+/** Hashes already settled. `claim` is synchronous, so two settlements of
+ * one hash in flight can't both win; `persist` writes it down. */
+export interface SettledStore {
+  claim(txHash: string): boolean;
+  persist(txHash: string): Promise<void>;
+}
+
+export function memoryStore(): SettledStore {
+  const seen = new Set<string>();
+  return {
+    claim(txHash) {
+      if (seen.has(txHash)) {
+        return false;
+      }
+      seen.add(txHash);
+      return true;
+    },
+    async persist() {},
+  };
+}
+
+const HASH = /^[0-9a-f]{64}$/;
+
+/** A store kept in a file, one hash per line, read once at start. A line
+ * that isn't a hash stops the start: a damaged record mustn't be read as
+ * "nothing settled". */
+export async function fileStore(path: string): Promise<SettledStore> {
+  let text = "";
+  try {
+    text = await readFile(path, "utf8");
+  } catch (e) {
+    if ((e as { code?: unknown }).code !== "ENOENT") {
+      throw e;
+    }
+  }
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") {
+    lines.pop();
+  }
+  for (const [i, line] of lines.entries()) {
+    if (!HASH.test(line)) {
+      throw new Error(`${path} line ${i + 1} is not a transaction hash`);
+    }
+  }
+  const memory = memoryStore();
+  for (const line of lines) {
+    memory.claim(line);
+  }
+  return {
+    claim: (txHash) => memory.claim(txHash),
+    persist: (txHash) => appendFile(path, `${txHash}\n`, { encoding: "utf8", flush: true }),
+  };
+}
+
+export interface SettleDeps {
+  guard: GuardAddress;
+  /** The guard's registry, "<index,subindex>". */
+  registry: string;
+  /** Our account: a requirement may name it as `extra.feePayer`, no other. */
+  sponsor: string;
+  /** Our chain's CAIP-2 id. */
+  network: string;
+  /** The schema's event type. */
+  types: Uint8Array;
+  node: { status(txHash: string): Promise<ItemStatus> };
+}
+
+type Checked = { ok: true; txHash: string } | { ok: false; reason: string; message: string; txHash: string };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function no(reason: string, message: string, txHash = ""): Checked {
+  return { ok: false, reason, message: plain(message), txHash };
+}
+
+const PREFIX = "invalid_exact_concordium_guard";
+
+async function check(body: unknown, deps: SettleDeps): Promise<Checked> {
+  if (!isObject(body) || body.x402Version !== 2) {
+    return no("invalid_x402_version", "only x402 version 2 is read");
+  }
+  const { paymentPayload: payment, paymentRequirements: req } = body;
+  if (!isObject(payment) || payment.x402Version !== 2) {
+    return no("invalid_x402_version", "the payment payload is not x402 version 2");
+  }
+  if (!isObject(req)) {
+    return no("invalid_payment_requirements", "no payment requirements");
+  }
+  if (req.scheme !== "exact") {
+    return no("unsupported_scheme", "only exact is supported");
+  }
+  if (req.network !== deps.network) {
+    return no("invalid_network", `this facilitator settles on ${deps.network} only`);
+  }
+  const problem = requirementsProblem(req, deps.registry, deps.sponsor, deps.network);
+  if (problem !== null) {
+    return no("invalid_payment_requirements", problem);
+  }
+  const { resource, accepted, payload } = payment;
+  try {
+    if (canonicalJson(accepted) !== canonicalJson(req)) {
+      return no("invalid_payload", "the payment answers other requirements");
+    }
+  } catch (e) {
+    return no("invalid_payload", (e as Error).message);
+  }
+  if (!isObject(resource) || typeof resource.url !== "string") {
+    return no("invalid_payload", "the payment names no resource");
+  }
+  if (!isObject(payload) || typeof payload.txHash !== "string" || !HASH.test(payload.txHash)) {
+    return no("invalid_payload", "payload.txHash is not a transaction hash in lowercase hex");
+  }
+  const txHash = payload.txHash;
+  let reference: string;
+  try {
+    reference = Buffer.from(challengeReference(2, resource, req)).toString("hex");
+  } catch (e) {
+    return no("invalid_payload", (e as Error).message, txHash);
+  }
+
+  let status: ItemStatus;
+  try {
+    status = await deps.node.status(txHash);
+  } catch (e) {
+    return no("unexpected_verify_error", `our node: ${(e as Error).message}`, txHash);
+  }
+  if (status.kind === "absent") {
+    return no("invalid_transaction_state", "our node doesn't know this transaction", txHash);
+  }
+  if (status.kind === "pending") {
+    return no("settlement_pending", "the transaction is not final yet", txHash);
+  }
+  if (status.summary === null) {
+    return no("unexpected_verify_error", "our node's summary is unknown to this SDK", txHash);
+  }
+  if (TransactionHash.toHexString(status.summary.hash) !== txHash) {
+    return no("unexpected_verify_error", "our node answered for another transaction", txHash);
+  }
+  let paid: Paid;
+  try {
+    paid = guardPaymentOf(status.summary, deps.guard, deps.types).paid;
+  } catch (e) {
+    return no("invalid_transaction_state", (e as Error).message, txHash);
+  }
+  const extra = req.extra as Record<string, unknown>;
+  if (paid.payTo !== req.payTo) {
+    return no(`${PREFIX}_recipient_mismatch`, "the guard paid another account", txHash);
+  }
+  if (paid.amount !== u64(req.amount as string, "amount")) {
+    return no(`${PREFIX}_amount_mismatch`, "the guard paid another amount", txHash);
+  }
+  if (paid.payeeAgent !== u64(extra.agentTokenId as string, "agentTokenId")) {
+    return no(`${PREFIX}_agent_mismatch`, "the guard paid for another agent", txHash);
+  }
+  if (paid.reference !== reference) {
+    return no(`${PREFIX}_reference_mismatch`, "the payment was for another challenge", txHash);
+  }
+  return { ok: true, txHash };
+}
+
+/** x402 `/verify`: read-only. */
+export async function verifyPayment(body: unknown, deps: SettleDeps): Promise<VerifyResponse> {
+  const payer = registryJson(deps.guard);
+  const c = await check(body, deps);
+  if (!c.ok) {
+    // `settlement_pending` is a settlement's code; to /verify, a payment not
+    // final yet is simply not valid yet.
+    const invalidReason = c.reason === "settlement_pending" ? "invalid_transaction_state" : c.reason;
+    return { isValid: false, invalidReason, invalidMessage: c.message, ...(c.txHash ? { payer } : {}) };
+  }
+  return { isValid: true, payer };
+}
+
+/** x402 `/settle`: the checks of `/verify`, then the hash is recorded and
+ * can't settle again. If writing it down fails, the answer is a failure and
+ * the hash stays claimed: a resource given twice is worse than one a
+ * human has to sort out. */
+export async function settlePayment(body: unknown, deps: SettleDeps & { store: SettledStore }): Promise<SettleResponse> {
+  const { network } = deps;
+  const payer = registryJson(deps.guard);
+  const c = await check(body, deps);
+  if (!c.ok) {
+    // `settlement_pending` must carry the hash; the others carry it when
+    // there was one to look at.
+    return { success: false, errorReason: c.reason, errorMessage: c.message, transaction: c.txHash, network };
+  }
+  if (!deps.store.claim(c.txHash)) {
+    return {
+      success: false,
+      errorReason: `${PREFIX}_already_settled`,
+      errorMessage: "this payment has already been settled once",
+      transaction: c.txHash,
+      network,
+      payer,
+    };
+  }
+  try {
+    await deps.store.persist(c.txHash);
+  } catch (e) {
+    return {
+      success: false,
+      errorReason: "unexpected_settle_error",
+      errorMessage: plain(`the settlement couldn't be recorded: ${(e as Error).message}`),
+      transaction: c.txHash,
+      network,
+      payer,
+    };
+  }
+  return { success: true, payer, transaction: c.txHash, network };
+}

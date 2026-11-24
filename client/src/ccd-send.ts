@@ -23,7 +23,6 @@
 
 import {
   AccountAddress,
-  AccountTransactionV1,
   Transaction,
   TransactionHash,
   TransactionSummaryType,
@@ -33,7 +32,7 @@ import type { AccountSigner, BlockItemSummary } from "@concordium/web-sdk";
 import type { CcdSubmission, GuardAddress } from "./ccd-node.ts";
 import { submissionOf } from "./ccd-node.ts";
 import type { CcdSender } from "./ccd-pay.ts";
-import { signPay } from "./ccd-sign.ts";
+import { signDigest as digest, signPay } from "./ccd-sign.ts";
 import { plain } from "./display.ts";
 import { withDeadline } from "./pay.ts";
 
@@ -55,10 +54,12 @@ export interface SenderNode {
 
 /** What the facilitator did with a signed `pay`. `refused` means it won't
  * sponsor it, so nothing was submitted: without the sponsor's signature the
- * transaction can't run, and it expires unsponsored. */
+ * transaction can't run, and it expires unsponsored. `unsure` means it
+ * co-signed it and its submission failed, so it may still run. */
 export type Handover =
   | { kind: "sponsored"; transaction: string }
-  | { kind: "refused"; why: string };
+  | { kind: "refused"; why: string }
+  | { kind: "unsure"; transaction: string; why: string };
 
 export interface Facilitator {
   /** Throws when it can't say (a lost connection, a malformed answer). */
@@ -85,14 +86,6 @@ export interface SenderOptions {
 export const HANDOVER_MS = 30_000;
 export const FINALITY_MARGIN_MS = 30_000;
 export const POLL_MS = 1_000;
-
-/** The sign digest both signatures cover: the header (the sponsor named in
- * it) and the payload. */
-function digest(signable: ReturnType<typeof Transaction.signableFromJSON>): string {
-  return Buffer.from(
-    AccountTransactionV1.signDigest(Transaction.preFinalized(signable as never) as AccountTransactionV1.Unsigned),
-  ).toString("hex");
-}
 
 /** Signatures as credential index, key index and hex. The indexes are
  * integer-like keys, which JavaScript always lists in ascending order, so
@@ -238,7 +231,11 @@ export function ccdSender(options: SenderOptions): CcdSender {
     }
     // Past its expiry the transaction can't be included; finalization can
     // still take a little longer.
-    return finalized(txHash, deadlineMs);
+    const outcome = await finalized(txHash, deadlineMs);
+    if (handover.kind === "unsure" && outcome.kind === "unknown") {
+      return { ...outcome, why: `the facilitator's submission failed (${plain(handover.why)}), and ${outcome.why}` };
+    }
+    return outcome;
   }
 
   // One transaction at a time; `send` throws only before signing, and the

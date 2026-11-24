@@ -261,6 +261,30 @@ test("a co-signed transaction that isn't ours plus the sponsor's signature is un
   }
 });
 
+test("a submission the facilitator couldn't confirm is followed by our own hash", async () => {
+  const unsure = async (tx: string) => ({ kind: "unsure" as const, transaction: await cosign(tx), why: "the submission failed: UNAVAILABLE" });
+  // It reached the chain after all: the outcome, as for any payment.
+  const w = world({ handover: unsure });
+  const r = await senderFor(w).pay(PARAM, 60);
+  assert.deepEqual(r, { kind: "final", events: ["aa"], tx_hash: hashOf(await cosign(w.signed[0])) });
+  // It never did: unknown, with our hash and the facilitator's reason.
+  const gone = world({ handover: unsure, status: async () => ({ kind: "absent" }) });
+  const g = await senderFor(gone).pay(PARAM, 60);
+  assert.deepEqual(g, {
+    kind: "unknown",
+    why: "the facilitator's submission failed (the submission failed: UNAVAILABLE), and our node hasn't seen the transaction by the deadline",
+    tx_hash: hashOf(await cosign(gone.signed[0])),
+  });
+  // A failed run is still read as one: nothing changed.
+  const failed = world({ handover: unsure, status: async (hash) => ({ kind: "finalized", summary: { ...(paidSummary(hash) as object), transactionType: TransactionKindString.Failed, rejectReason: null } as never }) });
+  assert.equal((await senderFor(failed).pay(PARAM, 60)).kind, "rejected");
+  // Something that isn't ours co-signed: unknown, never looked up.
+  const bad = world({ handover: async () => ({ kind: "unsure", transaction: "{}", why: "x" }) });
+  const b = await senderFor(bad).pay(PARAM, 60);
+  assert.deepEqual([b.kind, b.tx_hash], ["unknown", null]);
+  assert.ok(!bad.log.some((l) => l.startsWith("status")));
+});
+
 test("never final by the deadline: unknown, with our hash, after the expiry and the margin", async () => {
   const w = world({ status: async () => ({ kind: "absent" }) });
   const start = w.clock.ms;

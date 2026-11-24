@@ -20,7 +20,7 @@ import {
 } from "./ccd-guard.ts";
 import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
 import { plain, printable } from "./display.ts";
-import { requestFromChallenge } from "./ccd-x402.ts";
+import { paymentHeader, requestFromChallenge } from "./ccd-x402.ts";
 
 import {
   deserializeTypeValue,
@@ -551,17 +551,28 @@ export function directRequest(input: DirectInput, nowMs: number): PayRequest {
  * as a report, because by then the payment may have happened. */
 export async function ccdPay(
   input: CcdPayInput,
-  deps: { guard: GuardAddress; node: GuardNode; schema: Buffer; sender: CcdSender; sponsor: string },
+  deps: {
+    guard: GuardAddress;
+    node: GuardNode;
+    schema: Buffer;
+    sender: CcdSender;
+    sponsor: string;
+    /** The chain's CAIP-2 id, which an x402 challenge must name; testnet's
+     * unless set. */
+    network?: string;
+  },
 ): Promise<CcdPayReport> {
-  const { guard, node, schema, sender, sponsor } = deps;
+  const { guard, node, schema, sender, sponsor, network } = deps;
   // Chain time, not this machine's: the guard checks expiry against it.
   const now = await node.chainTimeMs();
   let request: PayRequest;
   let reference: string | null = null;
   let expiresInS = TX_EXPIRY_S;
+  let x402: { resource: unknown; accepted: unknown } | null = null;
   if ("x402" in input) {
     const config = await guardConfig(node, schema);
-    const from = requestFromChallenge(input.x402, config.registry, now, sponsor);
+    const from = requestFromChallenge(input.x402, config.registry, now, sponsor, network);
+    x402 = { resource: from.resource, accepted: from.accepted };
     request = from.request;
     reference = from.reference;
     expiresInS = Math.min(TX_EXPIRY_S, from.accepted.maxTimeoutSeconds as number);
@@ -588,7 +599,12 @@ export async function ccdPay(
     case "final":
       try {
         const decision = decisionOf(eventType(schema), sent.events, request);
-        return report(decision, request, json, deps, sent.tx_hash, reference);
+        const r = report(decision, request, json, deps, sent.tx_hash, reference);
+        if (x402 !== null && decision.kind === "Paid") {
+          // What the agent sends back to the resource server.
+          r.text += `\nx402 PAYMENT-SIGNATURE ${paymentHeader(x402.resource, x402.accepted, sent.tx_hash)}`;
+        }
+        return r;
       } catch (e) {
         return unknown(`the guard's events couldn't be read (${(e as Error).message})`, sent.tx_hash, reference);
       }
@@ -616,7 +632,8 @@ export const CCD_PAY_TOOL = {
         type: "object",
         description:
           "An x402 version 2 PaymentRequired challenge, unchanged. Its `exact` CCD requirements " +
-          "on Concordium testnet must name the payee in extra.agentRegistry and extra.agentTokenId.",
+          "on Concordium testnet must name the payee in extra.agentRegistry and extra.agentTokenId. " +
+          "When it's paid, the answer ends with the PAYMENT-SIGNATURE header to retry the request with.",
       },
       payee_agent: { type: "string", description: "The payee's token id in the registry, in decimal." },
       pay_to: { type: "string", description: "The payee agent's wallet, as the registry lists it." },

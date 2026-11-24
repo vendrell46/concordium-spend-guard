@@ -21,6 +21,7 @@ import {
   ReceiveName,
   RejectReasonTag,
   ReturnValue,
+  Transaction,
   TransactionEventTag,
   TransactionKindString,
   TransactionHash,
@@ -39,6 +40,7 @@ import type {
 } from "@concordium/web-sdk";
 
 import { CONTRACT } from "./ccd-guard.ts";
+import type { FacilitatorNode } from "./ccd-facilitator.ts";
 import { MAINNET, TESTNET } from "./ccd-x402.ts";
 import type { ItemStatus, SenderNode } from "./ccd-send.ts";
 
@@ -272,5 +274,34 @@ export function grpcSenderNode(client: SenderGrpcLike): SenderNode {
         throw e;
       }
     },
+  };
+}
+
+export type FacilitatorGrpcLike = GrpcLike &
+  SenderGrpcLike & {
+    sendTransaction(transaction: Transaction.Finalized): Promise<TransactionHash.Type>;
+  };
+
+/** Our facilitator's node: the guard's dry runs and chain time, an
+ * account's keys, the submission, and a transaction's status for x402's
+ * `/verify` and `/settle`. */
+export function grpcFacilitatorNode(
+  client: FacilitatorGrpcLike,
+  guard: GuardAddress,
+): FacilitatorNode & { status(txHash: string): Promise<ItemStatus> } {
+  const guardNode = grpcGuardNode(client, guard);
+  const sender = grpcSenderNode(client);
+  return {
+    guard: guardNode,
+    accountInfo: (address) => client.getAccountInfo(AccountAddress.fromBase58(address)),
+    async submit(transaction) {
+      const ours = Buffer.from(Transaction.getAccountTransactionHash(transaction)).toString("hex");
+      const theirs = TransactionHash.toHexString(await client.sendTransaction(transaction));
+      if (theirs !== ours) {
+        throw new Error(`the node took it under another hash, ${theirs}`);
+      }
+      return ours;
+    },
+    status: sender.status,
   };
 }

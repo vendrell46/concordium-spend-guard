@@ -19,10 +19,10 @@ import {
 
 import { loadSchema } from "../src/ccd-guard.ts";
 import type { Invoked } from "../src/ccd-node.ts";
-import { type FacilitatorNode, MAX_TIMEOUT_S, sponsorPay } from "../src/ccd-facilitator.ts";
+import { type FacilitatorNode, HOUR_MS, MAX_TIMEOUT_S, energyBudget, onceUntilExpiry, sponsorPay } from "../src/ccd-facilitator.ts";
 import { ccdSender } from "../src/ccd-send.ts";
 import type { SenderNode } from "../src/ccd-send.ts";
-import { signPay } from "../src/ccd-sign.ts";
+import { PAY_ENERGY, signPay } from "../src/ccd-sign.ts";
 
 const AGENT = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
 const SPONSOR = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
@@ -59,19 +59,32 @@ function accountInfo(address: string, pub: string) {
   } as never;
 }
 
-function facilitatorNode(over: { dry?: Invoked; pub?: string; submit?: () => Promise<string> } = {}) {
+function facilitatorNode(
+  over: { dry?: Invoked; pub?: string; submit?: () => Promise<string>; fail?: "time" | "invoke" | "keys" } = {},
+) {
   const calls: string[] = [];
   const submitted: Transaction.Finalized[] = [];
   const node: FacilitatorNode = {
     guard: {
       async invoke(entrypoint, parameter, invoker) {
         calls.push(`invoke ${entrypoint} ${Buffer.from(parameter).toString("hex")} as ${invoker}`);
+        if (over.fail === "invoke") {
+          throw new Error("UNAVAILABLE: invoke");
+        }
         return over.dry ?? { kind: "ok", returnValue: outcome("Paid") };
       },
-      chainTimeMs: async () => CHAIN_MS,
+      async chainTimeMs() {
+        if (over.fail === "time") {
+          throw new Error("UNAVAILABLE: block info");
+        }
+        return CHAIN_MS;
+      },
     },
     async accountInfo(address) {
       calls.push(`keys ${address}`);
+      if (over.fail === "keys") {
+        throw new Error("UNAVAILABLE: account");
+      }
       return accountInfo(address, over.pub ?? agentKey.pub);
     },
     async submit(tx) {
@@ -158,9 +171,113 @@ test("the structural check comes first: a transaction for another sponsor is nev
   assert.equal((await sponsorPay(await at(91n), { ...options(f.node), maxTimeoutS: 91n })).kind, "sponsored");
 });
 
-test("a failed submission after co-signing is an error, not a refusal", async () => {
-  const f = facilitatorNode({ submit: async () => { throw new Error("UNAVAILABLE"); } });
-  await assert.rejects(sponsorPay(signed, options(f.node)), /UNAVAILABLE/);
+test("a failed submission after co-signing is unsure, and carries the co-signed transaction", async () => {
+  const f = facilitatorNode({ submit: async () => { throw new Error("UNAVAILABLE\u202e"); } });
+  const r = await sponsorPay(signed, options(f.node));
+  assert.equal(r.kind, "unsure");
+  const { transaction, why } = r as Extract<typeof r, { kind: "unsure" }>;
+  assert.equal(why, "the submission failed: UNAVAILABLE\\u202e");
+  // What it tried to submit, so the agent can look for it by hash.
+  assert.equal(
+    Buffer.from(Transaction.getAccountTransactionHash(f.submitted[0])).toString("hex"),
+    Buffer.from(Transaction.getAccountTransactionHash(Transaction.finalize(Transaction.fromJSONString(transaction, Transaction.signableFromJSON)))).toString("hex"),
+  );
+  assert.match(JSON.parse(transaction).signatures.sponsor["0"]["0"], /^[0-9a-f]{128}$/);
+});
+
+test("a node that fails during the checks is a refusal: nothing was signed by us", async () => {
+  for (const fail of ["time", "invoke", "keys"] as const) {
+    const f = facilitatorNode({ fail });
+    const r = await sponsorPay(signed, options(f.node));
+    assert.equal(r.kind, "refused", fail);
+    assert.match((r as { why: string }).why, /^the facilitator couldn't check it: UNAVAILABLE/, fail);
+    assert.ok(!f.calls.includes("submit"), fail);
+  }
+});
+
+// ---- Once only -------------------------------------------------------------
+
+test("a signed transaction is sponsored once: a copy sent back from the chain is refused, and costs no budget", async () => {
+  const once = onceUntilExpiry();
+  const taken: bigint[] = [];
+  const budget = { take: (e: bigint) => (taken.push(e), { ok: true as const }) };
+  assert.equal((await sponsorPay(signed, { ...options(facilitatorNode().node), once, budget })).kind, "sponsored");
+  const replay = facilitatorNode();
+  const r = await sponsorPay(signed, { ...options(replay.node), once, budget });
+  assert.deepEqual(r, { kind: "refused", why: "this transaction has already been sponsored once" });
+  assert.ok(!replay.calls.includes("submit"));
+  assert.deepEqual(taken, [PAY_ENERGY]);
+  // Another transaction (another nonce) is another digest.
+  const next = await signPay({ guard: GUARD, agent: AGENT, sponsor: SPONSOR, nonce: 43n, expiryS: NOW_S + 60n, parameter: PARAM }, agentKey.signer);
+  assert.equal((await sponsorPay(next, { ...options(facilitatorNode().node), once, budget })).kind, "sponsored");
+  // A copy with a bad signature is refused for that, and doesn't take the
+  // digest from the real one.
+  const fresh = onceUntilExpiry();
+  assert.equal((await sponsorPay(signed, { ...options(facilitatorNode({ pub: key().pub }).node), once: fresh })).kind, "refused");
+  assert.equal((await sponsorPay(signed, { ...options(facilitatorNode().node), once: fresh })).kind, "sponsored");
+});
+
+test("what was sponsored is remembered until it expires, then forgotten", () => {
+  const once = onceUntilExpiry();
+  assert.equal(once.claim("aa", 100n, 50n), true);
+  assert.equal(once.claim("aa", 100n, 99n), false);
+  assert.equal(once.claim("bb", 100n, 99n), true);
+  // At its expiry the chain can't take it any more, so it's let go.
+  assert.equal(once.claim("aa", 200n, 100n), true);
+  assert.equal(once.claim("aa", 200n, 150n), false);
+});
+
+// ---- The sponsorship budget ------------------------------------------------
+
+test("the budget gives at most its energy in any hour, and says when there's room again", () => {
+  const clock = { t: 1_000 };
+  const b = energyBudget(10_000n, () => clock.t);
+  assert.deepEqual(b.take(4_000n), { ok: true });
+  clock.t = 2_000;
+  assert.deepEqual(b.take(6_000n), { ok: true });
+  // Full: 1 NRG more waits for the first to age out, at 1,000 + 1 hour.
+  clock.t = 3_000;
+  assert.deepEqual(b.take(1n), { ok: false, retryAfterMs: HOUR_MS - 2_000 });
+  // 5,000 needs both gone: the second goes at 2,000 + 1 hour.
+  assert.deepEqual(b.take(5_000n), { ok: false, retryAfterMs: HOUR_MS - 1_000 });
+  // A refusal takes nothing.
+  clock.t = 1_000 + HOUR_MS - 1;
+  assert.equal(b.take(1n).ok, false);
+  clock.t = 1_000 + HOUR_MS;
+  assert.deepEqual(b.take(4_000n), { ok: true });
+  assert.equal(b.take(1n).ok, false);
+  // More than an hour's budget never fits.
+  assert.deepEqual(energyBudget(10_000n, () => 0).take(10_001n), { ok: false, retryAfterMs: HOUR_MS });
+  assert.deepEqual(energyBudget(10_000n, () => 0).take(10_000n), { ok: true });
+  assert.throws(() => energyBudget(PAY_ENERGY - 1n), /can't sponsor one payment/);
+  assert.doesNotThrow(() => energyBudget(PAY_ENERGY));
+});
+
+test("a spent budget is a refusal with a retry time, and the budget pays only for what we sponsor", async () => {
+  const clock = { t: 0 };
+  const budget = energyBudget(PAY_ENERGY, () => clock.t);
+  // Refused before the budget: a call the guard won't run, and a bad
+  // signature. Neither takes from it.
+  assert.equal((await sponsorPay(signed, { ...options(facilitatorNode({ dry: { kind: "reject", code: -14, returnValue: null } }).node), budget })).kind, "refused");
+  assert.equal((await sponsorPay(signed, { ...options(facilitatorNode({ pub: key().pub }).node), budget })).kind, "refused");
+  const first = facilitatorNode();
+  assert.equal((await sponsorPay(signed, { ...options(first.node), budget })).kind, "sponsored");
+  // The transaction's own energy limit was taken: one pay fills it.
+  clock.t = 1_500;
+  const second = facilitatorNode();
+  const r = await sponsorPay(signed, { ...options(second.node), budget });
+  // Rounded up to whole seconds: 3,598.5 s is 3,599.
+  assert.deepEqual(r, {
+    kind: "over-budget",
+    why: "this hour's sponsorship budget is spent; try again in 3599 s",
+    retryAfterS: 3599,
+  });
+  assert.ok(!second.calls.includes("submit"));
+  // A retry time under a second is still 1 s.
+  clock.t = HOUR_MS - 1;
+  assert.equal(((await sponsorPay(signed, { ...options(facilitatorNode().node), budget })) as { retryAfterS: number }).retryAfterS, 1);
+  clock.t = HOUR_MS;
+  assert.equal((await sponsorPay(signed, { ...options(facilitatorNode().node), budget })).kind, "sponsored");
 });
 
 test("the agent's sender and our facilitator arrive at the same hash, and the payment is read from it", async () => {

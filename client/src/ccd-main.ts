@@ -26,9 +26,9 @@ export interface CcdSettings {
   allowedMicroCcd: bigint;
 }
 
-type Env = Record<string, string | undefined>;
+export type Env = Record<string, string | undefined>;
 
-function setting(env: Env, name: string): string {
+export function setting(env: Env, name: string): string {
   const value = env[name];
   if (value === undefined || value === "") {
     throw new Error(`${name} is not set`);
@@ -46,13 +46,12 @@ export function contractAddress(value: string, what: string): GuardAddress {
   return { index: BigInt(m[1]), subindex: BigInt(m[2]) };
 }
 
-function isLocal(host: string): boolean {
+export function isLocal(host: string): boolean {
   return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
 }
 
-/** The settings, all from the environment. The key never goes anywhere but
- * the signer: an error names the variable, never its value. */
-export function readSettings(env: Env): CcdSettings {
+/** `CSG_NODE` (host:port) and `CSG_NODE_TLS`. */
+export function nodeSettings(env: Env): CcdSettings["node"] {
   const nodeSetting = setting(env, "CSG_NODE");
   const nodeMatch = /^([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})$/.exec(nodeSetting);
   if (nodeMatch === null || Number(nodeMatch[2]) < 1 || Number(nodeMatch[2]) > 65535) {
@@ -70,7 +69,13 @@ export function readSettings(env: Env): CcdSettings {
   if (!tls && !isLocal(host)) {
     throw new Error("CSG_NODE_TLS=0 is only for a node on this machine");
   }
+  return { host, port, tls };
+}
 
+/** The settings, all from the environment. The key never goes anywhere but
+ * the signer: an error names the variable, never its value. */
+export function readSettings(env: Env): CcdSettings {
+  const node = nodeSettings(env);
   const agentKey = setting(env, "CSG_AGENT_KEY");
   if (!/^[0-9a-f]{64}$/.test(agentKey)) {
     throw new Error("CSG_AGENT_KEY must be the agent's ed25519 key, 64 lowercase hex characters");
@@ -99,7 +104,7 @@ export function readSettings(env: Env): CcdSettings {
     throw new Error("CSG_SPONSOR can't be the agent's own account");
   }
   return {
-    node: { host, port, tls },
+    node,
     guard: contractAddress(setting(env, "CSG_GUARD"), "CSG_GUARD"),
     agent,
     agentKey,
@@ -111,10 +116,15 @@ export function readSettings(env: Env): CcdSettings {
 
 export const MAX_ANSWER_CHARS = 65_536;
 
-/** Our facilitator over HTTP. `POST <url>/sponsor` with the signed
- * transaction; 200 with the co-signed transaction it submitted, or 409 with
- * why it won't sponsor it (nothing submitted). Anything else is an error,
- * which the sender reads as "unknown". */
+/** Our facilitator over HTTP (ccd-service.ts). `POST <url>/sponsor` with
+ * the signed transaction:
+ * - 200: the co-signed transaction it submitted;
+ * - 409, or 429 when it's busy or this hour's budget is spent: why it won't
+ *   sponsor it, and nothing was submitted;
+ * - 502: it co-signed and the submission failed, so it may still be on
+ *   its way; the co-signed transaction comes back, so the sender can look
+ *   for it by hash.
+ * Anything else is an error, which the sender reads as "unknown". */
 export function httpFacilitator(
   baseUrl: string,
   options: { fetch?: typeof globalThis.fetch; timeoutMs?: number } = {},
@@ -129,7 +139,7 @@ export function httpFacilitator(
         signal: AbortSignal.timeout(timeoutMs),
         redirect: "error",
       });
-      if (response.status !== 200 && response.status !== 409) {
+      if (![200, 409, 429, 502].includes(response.status)) {
         throw new Error(`the facilitator answered ${response.status}`);
       }
       // Our facilitator's answer is one transaction, a few KiB.
@@ -142,11 +152,15 @@ export function httpFacilitator(
         throw new Error("the facilitator's answer is not an object");
       }
       const fields = body as Record<string, unknown>;
-      if (response.status === 200) {
+      if (response.status === 200 || response.status === 502) {
         if (typeof fields.transaction !== "string") {
           throw new Error("the facilitator sent no transaction");
         }
-        return { kind: "sponsored", transaction: fields.transaction };
+        if (response.status === 200) {
+          return { kind: "sponsored", transaction: fields.transaction };
+        }
+        const why = typeof fields.error === "string" ? fields.error.slice(0, 300) : "its submission failed";
+        return { kind: "unsure", transaction: fields.transaction, why };
       }
       if (typeof fields.refused !== "string") {
         throw new Error("the facilitator refused without saying why");
@@ -171,7 +185,8 @@ export type RunPay = (args: unknown) => Promise<CcdPayReport>;
  * spend outside the guard, then build the tool. */
 export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promise<RunPay> {
   const { client, schema, facilitator } = deps;
-  const chain = chainOf(await genesisHash(client));
+  const genesis = await genesisHash(client);
+  const chain = chainOf(genesis);
   if (chain === "mainnet") {
     throw new Error("refusing to run on mainnet: this tool is for testnet");
   }
@@ -193,5 +208,13 @@ export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promi
   });
   // Async, so input it can't read comes back as a rejection like the rest.
   return async (args) =>
-    ccdPay(parseCcdPayInput(args), { guard: settings.guard, node, schema, sender, sponsor: settings.sponsor });
+    ccdPay(parseCcdPayInput(args), {
+      guard: settings.guard,
+      node,
+      schema,
+      sender,
+      sponsor: settings.sponsor,
+      // An x402 challenge must name this chain: testnet, or a local chain.
+      network: `ccd:${genesis.slice(0, 32)}`,
+    });
 }

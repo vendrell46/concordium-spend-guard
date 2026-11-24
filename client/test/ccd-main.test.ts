@@ -31,7 +31,10 @@ import { loadSchema } from "../src/ccd-guard.ts";
 import { MAX_ANSWER_CHARS, contractAddress, httpFacilitator, readSettings, startCcdPay } from "../src/ccd-main.ts";
 import type { CcdSettings } from "../src/ccd-main.ts";
 import type { Facilitator } from "../src/ccd-send.ts";
-import { TESTNET } from "../src/ccd-x402.ts";
+import { grpcSenderNode } from "../src/ccd-node.ts";
+import { eventType } from "../src/ccd-pay.ts";
+import { memoryStore, settlePayment, verifyPayment } from "../src/ccd-settle.ts";
+import { TESTNET, challengeReference } from "../src/ccd-x402.ts";
 
 const ALICE = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
 const BOB = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
@@ -141,7 +144,7 @@ function fakeFetch(status: number, body: unknown) {
   return { calls, fetch };
 }
 
-test("the hand-over is one POST to /sponsor; 200 is sponsored, 409 refused", async () => {
+test("the hand-over is one POST to /sponsor; 200 is sponsored, 409 and 429 refused, 502 unsure", async () => {
   const ok = fakeFetch(200, { transaction: "{cosigned}" });
   const r = await httpFacilitator("https://f.example.test", { fetch: ok.fetch }).sponsor("{signed}");
   assert.deepEqual(r, { kind: "sponsored", transaction: "{cosigned}" });
@@ -159,6 +162,27 @@ test("the hand-over is one POST to /sponsor; 200 is sponsored, 409 refused", asy
   const long = fakeFetch(409, { refused: "x".repeat(400) });
   const cut = await httpFacilitator("https://f.example.test", { fetch: long.fetch }).sponsor("{signed}");
   assert.equal((cut as { why: string }).why.length, 300);
+  // Busy or over its budget: nothing was submitted, as for a refusal.
+  const busy = fakeFetch(429, { refused: "this hour's sponsorship budget is spent; try again in 9 s", retryAfterS: 9 });
+  assert.deepEqual(await httpFacilitator("https://f.example.test", { fetch: busy.fetch }).sponsor("{signed}"), {
+    kind: "refused",
+    why: "this hour's sponsorship budget is spent; try again in 9 s",
+  });
+  // Co-signed, and its submission failed: the transaction comes back.
+  const unsure = fakeFetch(502, { error: "the submission failed: UNAVAILABLE", transaction: "{cosigned}" });
+  assert.deepEqual(await httpFacilitator("https://f.example.test", { fetch: unsure.fetch }).sponsor("{signed}"), {
+    kind: "unsure",
+    transaction: "{cosigned}",
+    why: "the submission failed: UNAVAILABLE",
+  });
+  const quiet = fakeFetch(502, { transaction: "{cosigned}", error: 1 });
+  assert.deepEqual(await httpFacilitator("https://f.example.test", { fetch: quiet.fetch }).sponsor("{signed}"), {
+    kind: "unsure",
+    transaction: "{cosigned}",
+    why: "its submission failed",
+  });
+  const longError = fakeFetch(502, { transaction: "{cosigned}", error: "e".repeat(400) });
+  assert.equal(((await httpFacilitator("https://f.example.test", { fetch: longError.fetch }).sponsor("{s}")) as { why: string }).why.length, 300);
   // At the size limit exactly, it's read.
   const edge = fakeFetch(200, `{"transaction":"${"x".repeat(MAX_ANSWER_CHARS - 18)}"}`);
   const big = await httpFacilitator("https://f.example.test", { fetch: edge.fetch }).sponsor("{signed}");
@@ -177,6 +201,9 @@ test("any other answer is an error, which the sender reads as unknown", async ()
     [200, { refused: "no" }, /sent no transaction/],
     [409, {}, /refused without saying why/],
     [409, { transaction: "{cosigned}" }, /refused without saying why/],
+    [429, {}, /refused without saying why/],
+    [502, { error: "the submission failed" }, /sent no transaction/],
+    [503, { refused: "busy" }, /answered 503/],
     [200, { transaction: "x".repeat(MAX_ANSWER_CHARS) }, /over 65536 characters/],
   ];
   for (const [status, body, why] of cases) {
@@ -213,6 +240,7 @@ function agentSigner() {
  * owner ALICE), BOB's balance, and a transaction that finalizes with
  * `events` on the second look. */
 function client(over: { genesis?: string; balance?: bigint; events?: string[] } = {}) {
+  const guardAddr = ContractAddress.create(1n, 7n);
   const calls: string[] = [];
   let looks = 0;
   return {
@@ -256,9 +284,14 @@ function client(over: { genesis?: string; balance?: bigint; events?: string[] } 
               sender: AccountAddress.fromBase58(BOB),
               transactionType: TransactionKindString.Update,
               events: [
+                // The transfer the vectors' Paid event (and the x402 test's)
+                // records: 1.5 CCD from the guard to BOB.
+                { tag: TransactionEventTag.Interrupted, address: guardAddr, events: [] },
+                { tag: TransactionEventTag.Transferred, from: guardAddr, to: AccountAddress.fromBase58(BOB), amount: CcdAmount.fromMicroCcd(1_500_000n) },
+                { tag: TransactionEventTag.Resumed, address: guardAddr, success: true },
                 {
                   tag: TransactionEventTag.Updated,
-                  address: ContractAddress.create(1n, 7n),
+                  address: guardAddr,
                   instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(BOB) },
                   amount: CcdAmount.zero(),
                   contractVersion: 1,
@@ -357,4 +390,62 @@ test("one payment end to end: signed by the agent, co-signed by our facilitator,
   await assert.rejects(run({ payee_agent: "5", pay_to: BOB, amount: "0" }), /zero|amount/i);
   await assert.rejects(run({ x402: {}, amount: "1" }), /comes alone/);
   assert.equal(f.seen.length, 2);
+});
+
+/** The guard's `Paid` for agent 5 paying BOB 1.5 CCD, with `reference`,
+ * written byte by byte (the vectors pin the layout). */
+function paidWith(reference: Uint8Array): string {
+  const u64 = (n: bigint) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(n);
+    return b;
+  };
+  return Buffer.concat([
+    Buffer.from([2]),
+    u64(7n),
+    Buffer.from([8]),
+    u64(5n),
+    Buffer.from(AccountAddress.fromBase58(BOB).decodedAddress),
+    u64(1_500_000n),
+    Buffer.from(reference),
+    Buffer.from([0]),
+  ]).toString("hex");
+}
+
+test("x402 end to end: the tool pays, and our facilitator verifies and settles its PAYMENT-SIGNATURE once", async () => {
+  for (const [genesis, network] of [
+    [TESTNET_GENESIS, TESTNET],
+    ["12".repeat(32), "ccd:12121212121212121212121212121212"],
+  ]) {
+    const resource = { url: "https://api.example.test/data", mimeType: "application/json" };
+    const accepted = { scheme: "exact", network, amount: "1500000", asset: "CCD", payTo: BOB, maxTimeoutSeconds: 60, extra: { feePayer: SPONSOR, agentRegistry: "<12802,0>", agentTokenId: "5" } };
+    const c = client({ genesis, events: [paidWith(challengeReference(2, resource, accepted))] });
+    const run = await startCcdPay(settings, { client: c.client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() });
+    const r = await run({ x402: { x402Version: 2, resource, accepts: [accepted] } });
+    assert.equal(r.status, "paid", r.text);
+    const m = /\nx402 PAYMENT-SIGNATURE ([A-Za-z0-9+/=]+)$/.exec(r.text);
+    assert.ok(m, r.text);
+    const payment = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+    assert.deepEqual(payment, { x402Version: 2, resource, accepted, payload: { txHash: r.tx_hash } });
+
+    // The resource server hands it to our facilitator with its own
+    // requirements; the facilitator reads the payment from the chain.
+    const deps = { guard: settings.guard, registry: "<12802,0>", sponsor: SPONSOR, network, types: eventType(schema), node: grpcSenderNode(c.client as never) };
+    const request = { x402Version: 2, paymentPayload: payment, paymentRequirements: accepted };
+    assert.deepEqual(await verifyPayment(request, deps), { isValid: true, payer: "<1,7>" }, network);
+    const store = memoryStore();
+    assert.equal((await settlePayment(request, { ...deps, store })).success, true);
+    assert.equal((await settlePayment(request, { ...deps, store })).success, false);
+
+    // A challenge naming another chain than this one isn't paid.
+    const other = { ...accepted, network: network === TESTNET ? "ccd:12121212121212121212121212121212" : TESTNET };
+    await assert.rejects(run({ x402: { x402Version: 2, resource, accepts: [other] } }), /network/);
+  }
+  // A refused x402 payment carries no header.
+  const c = client({ events: [vectors.events.find((v) => v.case === "Refused")!.hex] });
+  const run = await startCcdPay(settings, { client: c.client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() });
+  const accepted = { scheme: "exact", network: TESTNET, amount: "1500000", asset: "CCD", payTo: BOB, maxTimeoutSeconds: 60, extra: { agentRegistry: "<12802,0>", agentTokenId: "5" } };
+  const refused = await run({ x402: { x402Version: 2, resource: { url: "https://a.example.test" }, accepts: [accepted] } });
+  assert.equal(refused.status, "refused", refused.text);
+  assert.ok(!refused.text.includes("PAYMENT-SIGNATURE"));
 });
