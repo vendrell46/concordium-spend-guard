@@ -10,6 +10,8 @@
 // (`checkSignedPay` here; then a dry run and the sender's signature against
 // its on-chain keys), adds its signature and submits it.
 
+import { createHash } from "node:crypto";
+
 import {
   AccountAddress,
   AccountTransactionType,
@@ -54,6 +56,15 @@ export function sameAccount(a: string, b: string): boolean {
   const x = AccountAddress.fromBase58(a).decodedAddress;
   const y = AccountAddress.fromBase58(b).decodedAddress;
   return Buffer.from(x.subarray(0, 29)).equals(Buffer.from(y.subarray(0, 29)));
+}
+
+/** A transaction's hash as the node gives it: the SHA-256 of the whole
+ * block item, its leading tag byte included. web-sdk 12.0.2's
+ * `Transaction.getAccountTransactionHash` hashes the block item without
+ * that byte, so it never matches the node, for version 0 or version 1
+ * (vectors/testnet-tx-hash.json, two testnet transactions, 25 Nov). */
+export function transactionHash(finalized: Transaction.Finalized): string {
+  return createHash("sha256").update(Transaction.serializeBlockItem(finalized)).digest("hex");
 }
 
 /** The sign digest both signatures cover: the header (the sponsor named in

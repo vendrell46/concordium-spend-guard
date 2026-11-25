@@ -60,6 +60,52 @@ fn the_embedded_schema_is_the_committed_one() {
     );
 }
 
+/// Where `needle` occurs in `hay`.
+fn positions(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    hay.windows(needle.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == needle).then_some(i))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs the deployable module: scripts/ccd-deployable.sh"]
+fn the_deployable_module_carries_no_local_path() {
+    let (_, wasm) = deployable();
+    // Panic locations in the registry crates name their source files. Built
+    // without scripts/ccd-deployable.sh's remap they are absolute paths under
+    // CARGO_HOME, which would publish this machine's paths (its user name
+    // among them) on chain.
+    let crates = positions(&wasm, b"/registry/src/");
+    assert!(
+        !crates.is_empty(),
+        "no registry crate path at all: has the check gone stale?"
+    );
+    for at in crates {
+        assert!(
+            at >= 6 && &wasm[at - 6..at] == b"/cargo",
+            "a registry crate path not under /cargo: {:?}",
+            String::from_utf8_lossy(&wasm[at.saturating_sub(60)..at + 14])
+        );
+    }
+    let mut local: Vec<Vec<u8>> = [&b"/Users/"[..], b"/home/", b"/private/", b"/tmp/", b"C:\\"]
+        .iter()
+        .map(|s| s.to_vec())
+        .collect();
+    for var in ["HOME", "CARGO_HOME", "USER"] {
+        if let Some(v) = std::env::var_os(var).filter(|v| v.len() >= 4) {
+            local.push(v.into_encoded_bytes());
+        }
+    }
+    for needle in &local {
+        assert!(
+            positions(&wasm, needle).is_empty(),
+            "the module contains {:?}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs the deployable module: scripts/ccd-deployable.sh"]
 fn the_suite_runs_on_the_deployable_module_not_the_plain_build() {

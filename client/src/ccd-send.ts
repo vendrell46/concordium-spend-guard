@@ -32,7 +32,7 @@ import type { AccountSigner, BlockItemSummary } from "@concordium/web-sdk";
 import type { CcdSubmission, GuardAddress } from "./ccd-node.ts";
 import { submissionOf } from "./ccd-node.ts";
 import type { CcdSender } from "./ccd-pay.ts";
-import { signDigest as digest, signPay } from "./ccd-sign.ts";
+import { signDigest as digest, signPay, transactionHash } from "./ccd-sign.ts";
 import { plain } from "./display.ts";
 import { withDeadline } from "./pay.ts";
 
@@ -126,8 +126,7 @@ export function cosignedHash(ours: string, theirs: string): string {
   if (signatureList(back.signatures.sponsor) === "") {
     throw new Error("the facilitator sent back the transaction without its signature");
   }
-  const finalized = Transaction.finalize(back);
-  return Buffer.from(Transaction.getAccountTransactionHash(finalized)).toString("hex");
+  return transactionHash(Transaction.finalize(back));
 }
 
 /** A `CcdSender` for the `pay` tool. */

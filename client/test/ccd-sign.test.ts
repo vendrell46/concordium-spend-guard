@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import { AccountAddress, Transaction, buildBasicAccountSigner } from "@concordium/web-sdk";
 
-import { PAY_ENERGY, checkSignedPay, sameAccount, signPay } from "../src/ccd-sign.ts";
+import { PAY_ENERGY, checkSignedPay, sameAccount, signPay, transactionHash } from "../src/ccd-sign.ts";
 
 const AGENT = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
 const SPONSOR = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
@@ -145,4 +145,28 @@ test("aliases are the same account; a byte inside the first 29 is another", () =
   bytes[28] ^= 1;
   assert.equal(sameAccount(AGENT, AccountAddress.fromBuffer(bytes).address), false);
   assert.equal(sameAccount(AGENT, SPONSOR), false);
+});
+
+test("the transaction hash is the node's, from two real testnet transactions", async () => {
+  // A plain transfer (version 0) and a sponsored one (version 1), sent to
+  // testnet on 25 Nov; nodeHash is what the node answered to the submission
+  // and what the finalized summary carries.
+  const { readFileSync } = await import("node:fs");
+  const vectors = JSON.parse(
+    readFileSync(new URL("../../concordium/vectors/testnet-tx-hash.json", import.meta.url), "utf8"),
+  ) as { label: string; nodeHash: string; summaryHash: string; transaction: unknown }[];
+  assert.deepEqual(
+    vectors.map((v) => v.label),
+    ["v0 transfer", "v1 sponsored transfer"],
+  );
+  for (const v of vectors) {
+    assert.equal(v.summaryHash, v.nodeHash);
+    const finalized = Transaction.finalize(
+      Transaction.fromJSONString(JSON.stringify(v.transaction), Transaction.signableFromJSON),
+    );
+    assert.equal(transactionHash(finalized), v.nodeHash, v.label);
+    // The SDK's own function leaves out the block item's tag byte. If a
+    // later SDK fixes it, this fails, and transactionHash can go.
+    assert.notEqual(Buffer.from(Transaction.getAccountTransactionHash(finalized)).toString("hex"), v.nodeHash);
+  }
 });

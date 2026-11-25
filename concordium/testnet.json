@@ -1,0 +1,39 @@
+{
+  "network": "ccd:4221332d34e1694168c2a0c0b3fd0f27",
+  "roles": {
+    "owner": "3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM",
+    "agent": "3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb",
+    "sponsor": "3AUwX4pjUj7e35KxGypzVc3wkFnTx4nhE1s4ewo5DAGhhpMjYW",
+    "seller": "38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj"
+  },
+  "registry": "<12802,0>",
+  "moduleRef": "74272289ac2ae85e347c20889919f7f2e43876f5d1ce8e9883a43d3ec1a28b9f",
+  "guard": "<13159,0>",
+  "sellerAgent": "1491",
+  "txs": [
+    {
+      "step": "fund the sponsor",
+      "hash": "a61af2820d58d539d94942e75cfbeaa22af59992ec3c203dd835fc4a655a93e4"
+    },
+    {
+      "step": "fund the seller",
+      "hash": "976d410f3cb589bdad57775a5d282875075cfb075970006ebcf084ead8045c2b"
+    },
+    {
+      "step": "deploy the module",
+      "hash": "106df0634135f66cac7dd784d432a7f2149fd9b10d39bae73fae5f2bb3f186f2"
+    },
+    {
+      "step": "create the guard <13159,0>",
+      "hash": "9863294d4eb9567265c9d70fc6e199ae585a8744cd950e0665aa14fe1cf0d876"
+    },
+    {
+      "step": "fund the guard",
+      "hash": "67d41b0ac832f61b685b5722383492abe2ea87567863ce3fcfbbb2e84f4ec4b2"
+    },
+    {
+      "step": "register the seller as agent 1491",
+      "hash": "1a9d49aeedc3c2d29d995978470a09a020b774d5a12809d1a6489e5ca121e99f"
+    }
+  ]
+}

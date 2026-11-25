@@ -174,6 +174,41 @@ Its settings, from the environment (the key and the token are removed from it on
 
 It refuses to start on mainnet, when the sponsor's account (or an alias of it) is the guard's agent, owner or approver, and when the key isn't a key of the sponsor's account on chain (it signs a message with it and verifies that against the account). It reads the guard's agent at start, so restart it after `setAgent`: until then it refuses the new agent's payments, and the guard refuses the old key's.
 
+## On testnet
+
+The demo world has been on testnet since 25 Nov ([`testnet.json`](testnet.json): the accounts, the module, the guard, the seller's registry entry and every transaction that made them).
+
+| | |
+| --- | --- |
+| Guard | `<13159,0>`, module `74272289…8b9f` (the file `ccd-deployable.sh` tested, 64,351 bytes), policy: up to 1 CCD pays at once, up to 5 CCD waits for the owner, more is refused, 20 CCD a day |
+| Registry | testnet's CIS-8004, `<12802,0>` |
+| Seller (the demo API) | `38ceEmFs…WENrfRj`, registered as agent 1491; the registry holds its own address as the wallet |
+| Agent | `3WKk8aPV…AVAmMb`, holds no CCD |
+| Sponsor (our facilitator) | `3AUwX4pj…pMjYW` |
+| Owner and approver | `3Zzd2HYN…zKM` |
+
+The four accounts are test accounts under one testnet identity from the Concordium testnet IP's sample data (no real person), held by Zealynx.
+
+`node client/deploy/ccd-testnet.ts <module.wasm.v1> <dir>` builds the world (the steps are in [`client/src/ccd-deploy.ts`](../client/src/ccd-deploy.ts)): it funds the sponsor and the seller, deploys the module, creates and funds the guard, and registers the seller. Every step reads the chain first and acts only if its result isn't there, so a run that stops half-way finishes on the next one, and a run with everything in place sends nothing. It refuses anything but testnet, roles that share an account under any alias, an agent account that holds CCD, and a saved guard whose module, roles, registry or policy differ. Only the owner's and the seller's keys are read.
+
+**What the first payments showed** (25 Nov, `csg-pay-mcp` over stdio and `csg-facilitator` on this machine, against `grpc.testnet.concordium.com`):
+
+| Request | Outcome | Energy | Sponsor's fee |
+| --- | --- | --- | --- |
+| 0.5 CCD to agent 1491 | paid ([`a75a2a60…`](https://ccdexplorer.io/testnet/transaction/a75a2a606b19a3e12b955ac8f5a3d029a5e59953bb130193ba04ccfa45d29957)) | 2,142 NRG | 17.66 CCD |
+| 3 CCD to agent 1491 | held for the owner (`AboveThreshold`) | 2,088 NRG | 17.21 CCD |
+| 10 CCD to agent 1491 | refused (`AbovePerPaymentMax`) | 1,165 NRG | 9.60 CCD |
+| 0.2 CCD to agent 999999 | refused (`PayeeNotRegistered`) | | |
+| 0.2 CCD to agent 0, paid to our seller | refused (`PayToNotAgentWallet`): agent 0 is someone else's, with another wallet | | |
+
+Each took 5 to 7 seconds from the tool call to the final outcome, read from our own node. The agent paid nothing.
+
+**What testnet showed that the tests couldn't:**
+- **web-sdk 12.0.2's `Transaction.getAccountTransactionHash` isn't the node's hash.** It hashes the block item without its leading tag byte. The node's hash is the SHA-256 of the whole block item, for version 0 and for version 1 transactions. The node takes the transaction either way. But the facilitator would then have reported every submission as failed (502, "the node took it under another hash"), and the tool would have followed it under a hash the node never knows. So every payment, paid or not, would have read as `unknown`, with the money already moved. The unit tests used the SDK's function on both sides, so they agreed with each other. `transactionHash` in [`ccd-sign.ts`](../client/src/ccd-sign.ts) is now the only hash, and two real testnet transactions pin it ([`vectors/testnet-tx-hash.json`](vectors/testnet-tx-hash.json)). The test also fails if a later SDK fixes its function.
+- **Fees are about 8,240 microCCD per NRG** (a 501 NRG transfer cost 4.13 CCD). A paying `pay` costs the sponsor about 17.7 CCD, and deploying the module cost 585 CCD (70,955 NRG). The node also wants the fee for the most energy a transaction may use up front, so the deploy dry-runs the registry's `register` and sends it with what it used plus a quarter.
+- **A summary's `sender` keeps the alias a transaction was sent from.** The owner sent from an alias of its account (`…p9wX7TZ3Ly`, [`1263b520…`](https://ccdexplorer.io/testnet/transaction/1263b520ddca3aba44e6946732fae0100fa393d3007d1c240c9c58f845a1caa4)), and the summary named that alias, not the account's canonical address. So the sender's exact check of the agent is right, and the record export must group addresses by account (`is_alias`), not by spelling.
+- **The registry's `register` is open to any account**, and makes the caller the agent's owner and its wallet. It logs a CIS-2 mint (tag 254) with the new token id, which is how the deploy reads the id: a final transaction carries no return value.
+
 ## Running the tests
 
 ```sh
@@ -183,7 +218,7 @@ tools/clean scripts/ccd-test.sh --offline --locked
 
 **On the module we deploy.** `scripts/ccd-deployable.sh` runs the above, then builds the guard with cargo-concordium 5 (wasm-opt run, the schema embedded) into `target/deployable/ccd_spend_guard.wasm.v1` and runs the guard's whole suite again on that module, with [`guard/tests/deployable.rs`](guard/tests/deployable.rs): the embedded schema is the committed one, and the module under test isn't the plain build. The suite loads the module named by `CARGO_CONCORDIUM_TEST_MODULE_OUTPUT_PATH`, the variable `cargo concordium test --out` sets, so `cargo concordium test` runs it the same way. cargo-concordium is third-party, so install it into a directory of its own and run the script without keys in the environment (we run it on a copy of the repository with its own HOME and CARGO_HOME). CI does both.
 
-The module isn't byte-identical across machines (macOS and Linux built different references from the same source and lockfile on 21 Nov, and both passed). So deploy the very file a passing run of the script produced, `target/deployable/ccd_spend_guard.wasm.v1`, on the machine that deploys. A reference that must match the source, for mainnet, needs cargo-concordium's verifiable build.
+**The module carries no local path.** Until 25 Nov it did: the registry crates' panic locations are absolute paths under CARGO_HOME, so the module named this machine's folders (its user name among them), would have published them on chain, and differed from one machine to the next (macOS and Linux built different references on 21 Nov). The script now maps CARGO_HOME to `/cargo` for that build (`--remap-path-prefix`), and `the_deployable_module_carries_no_local_path` refuses a module with a registry path anywhere else, or with `/Users/`, `/home/`, `/private/`, `/tmp/`, HOME, CARGO_HOME or USER in it. Run on the 25 Nov module built without the remap, it fails. Still deploy the very file a passing run produced, `target/deployable/ccd_spend_guard.wasm.v1`; a reference anyone can rebuild, for mainnet, needs cargo-concordium's verifiable build.
 
 `scripts/ccd-test.sh` builds both contracts for `wasm32v1-none` (what cargo-concordium 5 uses; `rust-toolchain.toml` adds the target) and runs the tests. The guard's tests deploy both modules on `concordium-smart-contract-testing`'s chain, which validates them as the real chain does. Each `registry_*` test is the [agent-money-corpus](https://github.com/vendrell46/agent-money-corpus) case of the same name. One test runs the real testnet answers through the guard.
 
@@ -193,7 +228,9 @@ The module isn't byte-identical across machines (macOS and Linux built different
 
 ## Not done yet
 
-- The testnet deploy, which needs Carlos's testnet account.
-- Running the tool and the facilitator against a real node. Everything so far is tested against the SDK's own answer shapes, not a node.
+- An approval tool for held payments on Concordium (near-spend-guard's `nsg-approve` is NEAR's): it reads `viewPending`, shows the payload and its hash, and sends `approve` from the approver's account.
+- The demo's resource server: a 402, then `/verify` and `/settle` through our facilitator.
+- The record export, which must group addresses by account, since summaries keep aliases.
 - The facilitator has no limit per caller: a flood of forged `/sponsor` requests costs our node up to three calls each (chain time, the dry run, the agent's keys), with 8 in flight at most. Caching the agent's keys would make a forged request cost one.
-- On testnet, check that a summary's `sender` is the address the transaction was sent from, as the sender assumes (if the node wrote the canonical address instead, an agent configured under an alias would read every payment as `unknown`; the guard already refuses such an agent).
+- The hourly sponsorship budget is in energy (250,000 NRG, about 2,060 CCD at testnet's price). A leaked agent key can spend that much of the sponsor's CCD each hour on refused requests; on mainnet the budget should be set from the price.
+- If the deploy stops between a send and its save (a crash while waiting for finality), the next run creates a second guard or a second registry entry. The first is left unused; it costs test CCD only.

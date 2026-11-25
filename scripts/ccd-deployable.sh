@@ -17,7 +17,16 @@ cd concordium
 OUT="$PWD/target/deployable/ccd_spend_guard.wasm.v1"
 mkdir -p "$(dirname "$OUT")"
 cargo concordium --version
-(cd guard && cargo concordium build --schema-embed --out "$OUT" -- "$@")
+# The registry crates' panic locations are absolute paths under CARGO_HOME,
+# so the module would publish this machine's paths (its user name among
+# them) on chain, and differ from one machine to the next. Map them to
+# /cargo. Our own crate's paths are already relative. tests/deployable.rs
+# refuses a module that still carries a local path. (This replaces any
+# RUSTFLAGS of the caller's for that build, which is what a module meant to
+# be the same everywhere wants.)
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+(cd guard && CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$CARGO_HOME_DIR=/cargo" \
+    cargo concordium build --schema-embed --out "$OUT" -- "$@")
 CARGO_CONCORDIUM_TEST_MODULE_OUTPUT_PATH="$OUT" \
     cargo test -p ccd-spend-guard --test guard --test deployable "$@" -- --include-ignored --nocapture
 # (--nocapture prints the module reference and the energy each call used on

@@ -25,6 +25,7 @@ import {
 } from "@concordium/web-sdk";
 
 import { chainOf, genesisHash, grpcFacilitatorNode, grpcGuardNode, grpcSenderNode, invokedOf, itemStatusOf, submissionOf } from "../src/ccd-node.ts";
+import { transactionHash } from "../src/ccd-sign.ts";
 
 const GUARD = { index: 1n, subindex: 7n };
 const GUARD_ADDR = ContractAddress.create(1n, 7n);
@@ -287,7 +288,7 @@ test("the facilitator's node: keys by account, the submission under our own hash
   const signed = await signPay({ guard: GUARD, agent: ALICE, sponsor: SPONSOR, nonce: 1n, expiryS: 100n, parameter: Uint8Array.from([1]) }, signer());
   const cosigned = await Transaction.sponsor(Transaction.fromJSONString(signed, Transaction.signableFromJSON) as never, signer());
   const tx = Transaction.finalize(cosigned);
-  const ours = Buffer.from(Transaction.getAccountTransactionHash(tx)).toString("hex");
+  const ours = transactionHash(tx);
 
   const asked: string[] = [];
   const sent: unknown[] = [];

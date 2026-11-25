@@ -27,7 +27,7 @@ import {
 
 import type { Facilitator, Handover, ItemStatus, SenderNode } from "../src/ccd-send.ts";
 import { FINALITY_MARGIN_MS, ccdSender, cosignedHash } from "../src/ccd-send.ts";
-import { signPay } from "../src/ccd-sign.ts";
+import { signPay, transactionHash } from "../src/ccd-sign.ts";
 
 const AGENT = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
 const SPONSOR = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
@@ -51,7 +51,7 @@ async function cosign(signed: string, signer = sponsorKey): Promise<string> {
 
 function hashOf(cosigned: string): string {
   const t = Transaction.fromJSONString(cosigned, Transaction.signableFromJSON);
-  return Buffer.from(Transaction.getAccountTransactionHash(Transaction.finalize(t))).toString("hex");
+  return transactionHash(Transaction.finalize(t));
 }
 
 /** A paying `pay`'s summary, as the node gives it, under `hash`. */

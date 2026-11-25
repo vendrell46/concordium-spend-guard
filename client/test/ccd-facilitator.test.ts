@@ -22,7 +22,7 @@ import type { Invoked } from "../src/ccd-node.ts";
 import { type FacilitatorNode, HOUR_MS, MAX_TIMEOUT_S, energyBudget, onceUntilExpiry, sponsorPay } from "../src/ccd-facilitator.ts";
 import { ccdSender } from "../src/ccd-send.ts";
 import type { SenderNode } from "../src/ccd-send.ts";
-import { PAY_ENERGY, signPay } from "../src/ccd-sign.ts";
+import { PAY_ENERGY, signPay, transactionHash } from "../src/ccd-sign.ts";
 
 const AGENT = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
 const SPONSOR = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
@@ -93,7 +93,7 @@ function facilitatorNode(
       if (over.submit !== undefined) {
         return over.submit();
       }
-      return Buffer.from(Transaction.getAccountTransactionHash(tx)).toString("hex");
+      return transactionHash(tx);
     },
   };
   return { node, calls, submitted };
@@ -113,7 +113,7 @@ test("a guarded pay that passes: dry-run as the agent, its signature checked, co
   const back = JSON.parse(transaction);
   assert.deepEqual(back.signatures.sender, JSON.parse(signed).signatures.sender);
   assert.match(back.signatures.sponsor["0"]["0"], /^[0-9a-f]{128}$/);
-  assert.equal(txHash, Buffer.from(Transaction.getAccountTransactionHash(f.submitted[0])).toString("hex"));
+  assert.equal(txHash, transactionHash(f.submitted[0]));
   // Our signature verifies against our key, over the same digest.
   const t = Transaction.fromJSONString(transaction, Transaction.signableFromJSON) as never as { signatures: { sponsor: never } };
   assert.equal(await Transaction.verifySignature(t as never, t.signatures.sponsor, accountInfo(SPONSOR, sponsorKey.pub)), true);
@@ -179,8 +179,8 @@ test("a failed submission after co-signing is unsure, and carries the co-signed 
   assert.equal(why, "the submission failed: UNAVAILABLE\\u202e");
   // What it tried to submit, so the agent can look for it by hash.
   assert.equal(
-    Buffer.from(Transaction.getAccountTransactionHash(f.submitted[0])).toString("hex"),
-    Buffer.from(Transaction.getAccountTransactionHash(Transaction.finalize(Transaction.fromJSONString(transaction, Transaction.signableFromJSON)))).toString("hex"),
+    transactionHash(f.submitted[0]),
+    transactionHash(Transaction.finalize(Transaction.fromJSONString(transaction, Transaction.signableFromJSON))),
   );
   assert.match(JSON.parse(transaction).signatures.sponsor["0"]["0"], /^[0-9a-f]{128}$/);
 });

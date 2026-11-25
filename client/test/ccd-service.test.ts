@@ -24,6 +24,7 @@ import type { Sponsored } from "../src/ccd-facilitator.ts";
 import { loadSchema } from "../src/ccd-guard.ts";
 import { httpFacilitator } from "../src/ccd-main.ts";
 import { memoryStore } from "../src/ccd-settle.ts";
+import { transactionHash } from "../src/ccd-sign.ts";
 import {
   DEFAULT_ENERGY_PER_HOUR,
   MAX_BODY_BYTES,
@@ -411,7 +412,7 @@ function mockClient(over: { genesis?: string; pub?: string; sentHash?: string } 
       },
       async sendTransaction(tx: Transaction.Finalized) {
         calls.push("send");
-        return TransactionHash.fromHexString(over.sentHash ?? Buffer.from(Transaction.getAccountTransactionHash(tx)).toString("hex"));
+        return TransactionHash.fromHexString(over.sentHash ?? transactionHash(tx));
       },
     },
   };

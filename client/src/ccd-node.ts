@@ -43,6 +43,7 @@ import { CONTRACT } from "./ccd-guard.ts";
 import type { FacilitatorNode } from "./ccd-facilitator.ts";
 import { MAINNET, TESTNET } from "./ccd-x402.ts";
 import type { ItemStatus, SenderNode } from "./ccd-send.ts";
+import { transactionHash } from "./ccd-sign.ts";
 
 export interface GuardAddress {
   index: bigint;
@@ -295,7 +296,7 @@ export function grpcFacilitatorNode(
     guard: guardNode,
     accountInfo: (address) => client.getAccountInfo(AccountAddress.fromBase58(address)),
     async submit(transaction) {
-      const ours = Buffer.from(Transaction.getAccountTransactionHash(transaction)).toString("hex");
+      const ours = transactionHash(transaction);
       const theirs = TransactionHash.toHexString(await client.sendTransaction(transaction));
       if (theirs !== ours) {
         throw new Error(`the node took it under another hash, ${theirs}`);
