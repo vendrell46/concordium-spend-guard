@@ -101,7 +101,8 @@ function microCcd(value: unknown, what: string): bigint {
 
 // ---- The guard's events ----------------------------------------------------
 
-/** What `pay` logs about its request, and the pruning it may do first. */
+/** What `pay` logs about its request and the pruning it may do first, and
+ * what `approve` and `reject` log. */
 export type GuardEvent =
   | { kind: "Refused"; requestId: bigint; payeeAgent: bigint; payTo: string; amount: bigint; reason: string }
   | {
@@ -123,12 +124,13 @@ export type GuardEvent =
       mode: string;
     }
   | { kind: "Expired"; requestId: bigint }
+  | { kind: "Rejected"; requestId: bigint; by: string }
   | { kind: "Other"; name: string };
 
 /** Each event's size: its tag, the u64 request id, the token id (a length
  * byte and 8 bytes), an address and a u64 amount, then its own fields. The
  * SDK ignores bytes after a value (12.0.2), so sizes are checked here. */
-const EVENT_BYTES: Record<string, number> = { Refused: 59, Held: 91, Paid: 91, Expired: 9 };
+const EVENT_BYTES: Record<string, number> = { Refused: 59, Held: 91, Paid: 91, Expired: 9, Rejected: 41 };
 
 /** The schema's type for the guard's events. */
 export function eventType(schema: Buffer): Uint8Array {
@@ -159,6 +161,9 @@ export function decodeEvent(types: Uint8Array, hex: string): GuardEvent {
   const requestId = big(f, "request_id");
   if (name === "Expired") {
     return { kind: "Expired", requestId };
+  }
+  if (name === "Rejected") {
+    return { kind: "Rejected", requestId, by: accountJson(String(f.by), "by") };
   }
   const common = {
     requestId,
@@ -193,10 +198,11 @@ export type Decision = Extract<GuardEvent, { kind: "Refused" | "Held" | "Paid" }
  * expiries of other requests a full queue pruned first. */
 export function decisionOf(types: Uint8Array, events: string[], sent: PayRequest): Decision {
   const decoded = events.map((e) => decodeEvent(types, e));
-  const decisions = decoded.filter((e): e is Decision => e.kind !== "Expired" && e.kind !== "Other");
-  const other = decoded.find((e) => e.kind === "Other");
+  const isDecision = (e: GuardEvent): e is Decision => e.kind === "Refused" || e.kind === "Held" || e.kind === "Paid";
+  const decisions = decoded.filter(isDecision);
+  const other = decoded.find((e) => e.kind !== "Expired" && !isDecision(e));
   if (other !== undefined) {
-    throw new Error(`pay logged ${(other as { name: string }).name}`);
+    throw new Error(`pay logged ${other.kind === "Other" ? other.name : other.kind}`);
   }
   if (decisions.length !== 1) {
     throw new Error(`pay logged ${decisions.length} decisions`);

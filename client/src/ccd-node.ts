@@ -40,6 +40,7 @@ import type {
 } from "@concordium/web-sdk";
 
 import { CONTRACT } from "./ccd-guard.ts";
+import type { ApproverNode } from "./ccd-approve.ts";
 import type { FacilitatorNode } from "./ccd-facilitator.ts";
 import { MAINNET, TESTNET } from "./ccd-x402.ts";
 import type { ItemStatus, SenderNode } from "./ccd-send.ts";
@@ -303,6 +304,21 @@ export function grpcFacilitatorNode(
       }
       return ours;
     },
+    status: sender.status,
+  };
+}
+
+/** The approver's node (csg-approve): the guard's views and dry runs, the
+ * approver's keys and nonce, the submission, and its status. `submit` gives
+ * the node's own hash, for the caller to compare with ours. */
+export function grpcApproverNode(client: FacilitatorGrpcLike, guard: GuardAddress): ApproverNode {
+  const sender = grpcSenderNode(client);
+  return {
+    guard: grpcGuardNode(client, guard),
+    genesisHex: () => genesisHash(client),
+    accountInfo: (address) => client.getAccountInfo(AccountAddress.fromBase58(address)),
+    nextNonce: sender.nextNonce,
+    submit: async (transaction) => TransactionHash.toHexString(await client.sendTransaction(transaction)),
     status: sender.status,
   };
 }

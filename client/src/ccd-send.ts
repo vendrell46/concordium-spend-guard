@@ -129,6 +129,59 @@ export function cosignedHash(ours: string, theirs: string): string {
   return transactionHash(Transaction.finalize(back));
 }
 
+/** What `followFinal` reads a transaction against. */
+export interface Follow {
+  guard: GuardAddress;
+  /** The account that signed it: a summary from any other isn't ours. */
+  sender: string;
+  /** The guard's entrypoint it calls. */
+  entrypoint: string;
+  node: Pick<SenderNode, "status">;
+  pollMs: number;
+  sleep: (ms: number) => Promise<void>;
+  now: () => number;
+}
+
+/** Reads the transaction from our node until it's final, or until the
+ * deadline. Node errors are retried: the facilitator may submit through
+ * another node, and ours may be slow to see it. Never throws. */
+export async function followFinal(f: Follow, txHash: string, deadlineMs: number): Promise<CcdSubmission> {
+  const { guard, sender, entrypoint, node, pollMs, sleep, now } = f;
+  let last = "the transaction never reached our node";
+  for (;;) {
+    try {
+      // A node that doesn't answer mustn't hold the tool past its deadline.
+      const status = await withDeadline(node.status(txHash), Math.max(1, deadlineMs - now()));
+      if (status === "timeout") {
+        return { kind: "unknown", why: "our node didn't answer by the deadline", tx_hash: txHash };
+      }
+      if (status.kind === "finalized") {
+        if (status.summary === null) {
+          return { kind: "unknown", why: "our node's summary is unknown to this SDK", tx_hash: txHash };
+        }
+        const summary = status.summary;
+        if (TransactionHash.toHexString(summary.hash) !== txHash) {
+          return { kind: "unknown", why: "our node answered for another transaction", tx_hash: txHash };
+        }
+        if (
+          summary.type === TransactionSummaryType.AccountTransaction &&
+          !AccountAddress.equals(summary.sender, AccountAddress.fromBase58(sender))
+        ) {
+          return { kind: "unknown", why: "the transaction under our hash is another account's", tx_hash: txHash };
+        }
+        return submissionOf(summary, guard, entrypoint);
+      }
+      last = status.kind === "pending" ? "the transaction is not final yet" : "our node hasn't seen the transaction";
+    } catch (e) {
+      last = `our node: ${(e as Error).message}`;
+    }
+    if (now() + pollMs > deadlineMs) {
+      return { kind: "unknown", why: `${plain(last)} by the deadline`, tx_hash: txHash };
+    }
+    await sleep(pollMs);
+  }
+}
+
 /** A `CcdSender` for the `pay` tool. */
 export function ccdSender(options: SenderOptions): CcdSender {
   const {
@@ -145,44 +198,8 @@ export function ccdSender(options: SenderOptions): CcdSender {
     now = Date.now,
   } = options;
 
-  /** Reads the transaction from our node until it's final, or until the
-   * deadline. Node errors are retried: the facilitator may submit through
-   * another node, and ours may be slow to see it. */
-  async function finalized(txHash: string, deadlineMs: number): Promise<CcdSubmission> {
-    let last = "the transaction never reached our node";
-    for (;;) {
-      try {
-        // A node that doesn't answer mustn't hold the tool past its deadline.
-        const status = await withDeadline(node.status(txHash), Math.max(1, deadlineMs - now()));
-        if (status === "timeout") {
-          return { kind: "unknown", why: "our node didn't answer by the deadline", tx_hash: txHash };
-        }
-        if (status.kind === "finalized") {
-          if (status.summary === null) {
-            return { kind: "unknown", why: "our node's summary is unknown to this SDK", tx_hash: txHash };
-          }
-          const summary = status.summary;
-          if (TransactionHash.toHexString(summary.hash) !== txHash) {
-            return { kind: "unknown", why: "our node answered for another transaction", tx_hash: txHash };
-          }
-          if (
-            summary.type === TransactionSummaryType.AccountTransaction &&
-            !AccountAddress.equals(summary.sender, AccountAddress.fromBase58(agent))
-          ) {
-            return { kind: "unknown", why: "the transaction under our hash is another account's", tx_hash: txHash };
-          }
-          return submissionOf(summary, guard, "pay");
-        }
-        last = status.kind === "pending" ? "the transaction is not final yet" : "our node hasn't seen the transaction";
-      } catch (e) {
-        last = `our node: ${(e as Error).message}`;
-      }
-      if (now() + pollMs > deadlineMs) {
-        return { kind: "unknown", why: `${plain(last)} by the deadline`, tx_hash: txHash };
-      }
-      await sleep(pollMs);
-    }
-  }
+  const finalized = (txHash: string, deadlineMs: number) =>
+    followFinal({ guard, sender: agent, entrypoint: "pay", node, pollMs, sleep, now }, txHash, deadlineMs);
 
   async function send(parameter: Uint8Array, expiresInS: number): Promise<CcdSubmission> {
     if (!Number.isInteger(expiresInS) || expiresInS < 1) {

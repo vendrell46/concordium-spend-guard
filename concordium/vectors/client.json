@@ -205,6 +205,17 @@
       }
     },
     {
+      "case": "Rejected",
+      "entrypoint": "event",
+      "hex": "0402010000000000001111111111111111111111111111111111111111111111111111111111111111",
+      "json": {
+        "Rejected": {
+          "by": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+          "request_id": 258
+        }
+      }
+    },
+    {
       "case": "Deposited",
       "entrypoint": "event",
       "hex": "0500111111111111111111111111111111111111111111111111111111111111111140420f0000000000",
@@ -958,6 +969,22 @@
       "json": {
         "None": []
       }
+    },
+    {
+      "case": "three, one above 2^53",
+      "entrypoint": "pendingIds",
+      "hex": "03000000000000000000000000010000000000000100000000002000",
+      "json": [
+        0,
+        256,
+        9007199254740993
+      ]
+    },
+    {
+      "case": "none",
+      "entrypoint": "pendingIds",
+      "hex": "00000000",
+      "json": []
     },
     {
       "case": "typical",

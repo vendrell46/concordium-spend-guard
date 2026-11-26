@@ -17,6 +17,7 @@
     "near-api-js": "7.4.0"
   },
   "bin": {
+    "csg-approve": "bin/csg-approve.ts",
     "csg-facilitator": "bin/csg-facilitator.ts",
     "csg-pay-mcp": "bin/csg-pay-mcp.ts",
     "nsg-approve": "bin/nsg-approve.ts",

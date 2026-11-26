@@ -516,6 +516,19 @@ fn the_client_vectors_are_current() {
         &rv("viewPending"),
         &to_bytes(&None::<Pending>),
     ));
+    // What `csg-approve list` reads: ids in numeric order, one past 2^53.
+    return_values.push(vector(
+        "three, one above 2^53",
+        "pendingIds",
+        &rv("pendingIds"),
+        &to_bytes(&vec![0u64, 256, (1 << 53) + 1]),
+    ));
+    return_values.push(vector(
+        "none",
+        "pendingIds",
+        &rv("pendingIds"),
+        &to_bytes(&Vec::<u64>::new()),
+    ));
     // What the `pay` tool checks before it starts: whose agent, which
     // registry, paused or not.
     let config = ConfigView {
@@ -627,6 +640,13 @@ fn the_client_vectors_are_current() {
             },
         ),
         ("Expired", GuardEvent::Expired { request_id: 4 }),
+        (
+            "Rejected",
+            GuardEvent::Rejected {
+                request_id: 258,
+                by: ALICE,
+            },
+        ),
         (
             "Deposited",
             GuardEvent::Deposited {

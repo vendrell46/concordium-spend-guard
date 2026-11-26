@@ -60,7 +60,7 @@ const find = (list: Vector[], entrypoint: string, c: string) => {
 test("the vectors cover what the tools send and read", () => {
   assert.equal(big.contract, "ccd_spend_guard");
   assert.deepEqual(new Set(big.parameters.map((v) => v.entrypoint)), new Set(["pay", "approve", "reject", "viewPending"]));
-  assert.equal(big.return_values.length, 12);
+  assert.equal(big.return_values.length, 14);
   assert.equal(big.payload_hashes.length, 3);
 });
 

@@ -174,6 +174,39 @@ Its settings, from the environment (the key and the token are removed from it on
 
 It refuses to start on mainnet, when the sponsor's account (or an alias of it) is the guard's agent, owner or approver, and when the key isn't a key of the sponsor's account on chain (it signs a message with it and verifies that against the account). It reads the guard's agent at start, so restart it after `setAgent`: until then it refuses the new agent's payments, and the guard refuses the old key's.
 
+## Approving a held payment: `csg-approve`
+
+A payment above the approval threshold, or past the daily cap, waits in the guard for its approver. [`client/bin/csg-approve.ts`](../client/bin/csg-approve.ts) is what the approver runs, on their own machine ([`ccd-approve.ts`](../client/src/ccd-approve.ts) has the rules):
+
+```sh
+csg-approve list                # what the guard holds
+csg-approve <request_id>        # show one, dry-run its approval, approve it
+csg-approve reject <request_id> # show one and drop it without paying
+```
+
+It reads `$XDG_CONFIG_HOME/concordium-spend-guard/approver.json` (or `~/.config/...`):
+
+```json
+{
+  "guard": "<13159,0>",
+  "approver": "3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM",
+  "node": "grpc.testnet.concordium.com:20000",
+  "key_file": "/absolute/path/to/approver-key.json"
+}
+```
+
+The key comes from `CSG_APPROVER_KEY` (64 hex characters, removed from the environment at start, as `csg-pay-mcp` and `csg-facilitator` do with theirs), or else from `key_file`: `{ "address", "signKey" }`, readable by its owner only (the tool refuses any other mode), with the approver's address exactly.
+
+- **The request number is the only thing taken from the agent's side.** The guard comes from the config and the payment from that guard (`viewPending`), so a compromised agent can't print a command that pays something else. `approve` sends back exactly the payload the guard stored, and the guard refuses any other (`PayloadMismatch`).
+- **It shows every field before anything is signed:** the amount in CCD and in microCCD, the account paid, the payee's agent id and registry, the reference, the expiry, and the payload hash. The hash is the one the agent's `pay` tool printed when the guard held it, so the two can be compared.
+- **It dry-runs the approval as the approver** and goes on only if the guard would pay exactly this payment now. Otherwise it says why and stops: the guard would refuse it (the registry or the policy changed; `reject` drops it), it expired, the guard is paused, or the guard holds less than the amount (the request waits for a top-up).
+- **Nothing is signed until the person types the request number back**, at a terminal: the tool refuses input from a pipe. Then it dry-runs again, since the person may have taken minutes, reads the key file, and checks that the key is a key of the approver's account on chain before it signs.
+- **It reads the outcome from the transaction's events**, from our own node, by our own hash: exactly one event about this request, `Paid` in `Approved` mode to its payee for its amount with its reference, or `Refused`, or `Expired`. Anything else is `unknown`. After the submission nothing throws: a lost answer is followed by hash until the transaction's expiry plus 30 seconds.
+- **Running it again is safe.** An approved entry is gone, so a second run finds no request. A run while the first is still pending stops, because the approver's earlier transaction isn't final.
+- **It signs**, unlike near-spend-guard's `nsg-approve`, which hands over to near CLI. Concordium has no CLI the demo can rely on to show a contract parameter, so the confirmation is ours. The key never reaches the agent's process.
+
+`list` and `reject` don't depend on expiry: an expired request is marked in the list and can still be rejected (or anyone can prune it). Rejecting works while the guard is paused.
+
 ## On testnet
 
 The demo world has been on testnet since 25 Nov ([`testnet.json`](testnet.json): the accounts, the module, the guard, the seller's registry entry and every transaction that made them).
@@ -203,6 +236,17 @@ The four accounts are test accounts under one testnet identity from the Concordi
 
 Each took 5 to 7 seconds from the tool call to the final outcome, read from our own node. The agent paid nothing.
 
+**Approvals** (26 Nov): two more payments held through `csg-pay-mcp` and `csg-facilitator` as requests 5 and 6, then `csg-approve` as the owner:
+
+| | Outcome | Energy | Fee |
+| --- | --- | --- | --- |
+| `pay` 3 CCD to agent 1491 | held as request 5 ([`a82d8f3b…`](https://ccdexplorer.io/testnet/transaction/a82d8f3b5fd4a261d560ddd7c9ac791bbb2440a38111d3e7333fb094f08998d5)) | 2,106 NRG | the sponsor's |
+| `pay` 2 CCD to agent 1491 | held as request 6 ([`00deecb7…`](https://ccdexplorer.io/testnet/transaction/00deecb733ff153c0a45bad6a20d5eb3d0e7f9cf86f55d210abebe12bcb1a9f2)) | 2,100 NRG | the sponsor's |
+| `csg-approve 5` | paid 3 CCD to the seller ([`e8bca40b…`](https://ccdexplorer.io/testnet/transaction/e8bca40ba25f3df60760b30c80bd0bbf6b051fdf010c53a4b87153df3b3879ba)): the registry was asked again, then the transfer | 2,087 NRG | 17.20 CCD, the owner's |
+| `csg-approve reject 6` | dropped without paying ([`54cbcf0c…`](https://ccdexplorer.io/testnet/transaction/54cbcf0c2771202f4a75f7e4d081877c2ec46774a52c160535dc59cbb27e2e20)) | 993 NRG | 8.18 CCD, the owner's |
+
+The hash `csg-approve` showed for request 5 (`0917386b…07d5`) is the one the `pay` tool printed when the guard held it. Request 1, held on 25 Nov, shows in `list` as expired. Piped input was refused, and the confirmation went in through a terminal.
+
 **What testnet showed that the tests couldn't:**
 - **web-sdk 12.0.2's `Transaction.getAccountTransactionHash` isn't the node's hash.** It hashes the block item without its leading tag byte. The node's hash is the SHA-256 of the whole block item, for version 0 and for version 1 transactions. The node takes the transaction either way. But the facilitator would then have reported every submission as failed (502, "the node took it under another hash"), and the tool would have followed it under a hash the node never knows. So every payment, paid or not, would have read as `unknown`, with the money already moved. The unit tests used the SDK's function on both sides, so they agreed with each other. `transactionHash` in [`ccd-sign.ts`](../client/src/ccd-sign.ts) is now the only hash, and two real testnet transactions pin it ([`vectors/testnet-tx-hash.json`](vectors/testnet-tx-hash.json)). The test also fails if a later SDK fixes its function.
 - **Fees are about 8,240 microCCD per NRG** (a 501 NRG transfer cost 4.13 CCD). A paying `pay` costs the sponsor about 17.7 CCD, and deploying the module cost 585 CCD (70,955 NRG). The node also wants the fee for the most energy a transaction may use up front, so the deploy dry-runs the registry's `register` and sends it with what it used plus a quarter.
@@ -228,7 +272,7 @@ tools/clean scripts/ccd-test.sh --offline --locked
 
 ## Not done yet
 
-- An approval tool for held payments on Concordium (near-spend-guard's `nsg-approve` is NEAR's): it reads `viewPending`, shows the payload and its hash, and sends `approve` from the approver's account.
+- `csg-approve` shows the payee as an agent id and the account paid, which the guard checks against the registry. It doesn't show the registry entry's name or owner, which is what tells a person who agent 1491 is. Reading `agentOf` there (with every string escaped: testnet agent 11's `agent_uri` is a `<script>` tag) is next.
 - The demo's resource server: a 402, then `/verify` and `/settle` through our facilitator.
 - The record export, which must group addresses by account, since summaries keep aliases.
 - The facilitator has no limit per caller: a flood of forged `/sponsor` requests costs our node up to three calls each (chain time, the dry run, the agent's keys), with 8 in flight at most. Caching the agent's keys would make a forged request cost one.
