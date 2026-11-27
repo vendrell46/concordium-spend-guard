@@ -1,10 +1,12 @@
 extern crate std;
 
 use super::*;
-use std::{string::ToString, vec::Vec};
+use std::{string::ToString, vec, vec::Vec};
 
 const VECTORS: &str = include_str!("../../vectors/agentof-testnet.txt");
 const OWNER: &str = "5b22021a5a27dc3a25d9cde2887e208f818b5a55dcfc6b2c3c0271634ab331c9";
+/// Our demo seller, agent 1491 (registered 25 Nov).
+const SELLER: &str = "18ae8ffa061cf2550d441c836211b5e25dc205668a1381a77a4c1e43c3e0fa2c";
 
 fn hex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2), "odd hex length");
@@ -40,7 +42,7 @@ fn vector(id: u64) -> Vec<u8> {
 #[test]
 fn every_testnet_answer_round_trips_byte_for_byte() {
     let all = vectors();
-    assert_eq!(all.len(), 7);
+    assert_eq!(all.len(), 8);
     for (id, bytes) in all {
         let parsed = parse_agent_of(&bytes).unwrap_or_else(|_| panic!("id {id} parses"));
         assert_eq!(
@@ -96,6 +98,19 @@ fn testnet_answers_mean_what_the_vector_file_says() {
 
     assert_eq!(v(174).unwrap().on_chain_metadata.len(), 6);
     assert_eq!(v(999999), None);
+
+    // Our demo seller: active, its own wallet, and only a name.
+    let a1491 = v(1491).unwrap();
+    assert_eq!(a1491.status, AgentStatus::Active);
+    assert_eq!(a1491.agent_wallet, Some(a1491.owner_account));
+    assert_eq!(a1491.agent_uri, None);
+    assert_eq!(
+        a1491.on_chain_metadata,
+        vec![MetadataEntry {
+            key: "name".into(),
+            value: b"concordium-spend-guard demo seller".to_vec(),
+        }]
+    );
 }
 
 #[test]
@@ -112,6 +127,8 @@ fn the_payee_rule_on_testnet_answers() {
     assert_eq!(check(48, &owner), PayeeCheck::Revoked);
     assert_eq!(check(53, &owner), PayeeCheck::NoWallet);
     assert_eq!(check(999999, &owner), PayeeCheck::NotRegistered);
+    assert_eq!(check(1491, &account(SELLER)), PayeeCheck::Pays);
+    assert_eq!(check(1491, &owner), PayeeCheck::NotAgentWallet);
     // An answer for another agent is never taken as this agent's.
     let a0 = parse_agent_of(&vector(0)).unwrap();
     assert_eq!(

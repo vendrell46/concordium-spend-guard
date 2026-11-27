@@ -39,16 +39,21 @@ import {
   describeHeld,
   keyFileProblem,
   listLine,
+  type Payee,
   loadApproverKey,
+  ownerIdentity,
   parseApproverConfig,
   parseKeyFile,
+  payeeLines,
   pendingIds,
+  readPayee,
   rejectEnd,
   runApprover,
 } from "../src/ccd-approve.ts";
 import { encodeParameter, loadSchema, payloadHash } from "../src/ccd-guard.ts";
-import { type Invoked, grpcApproverNode } from "../src/ccd-node.ts";
+import { type Invoked, grpcApproverNode, registryAgentOf } from "../src/ccd-node.ts";
 import { decisionOf, decodeEvent, eventType, heldRequest } from "../src/ccd-pay.ts";
+import { parseAgentOf } from "../src/ccd-registry.ts";
 import type { ItemStatus } from "../src/ccd-send.ts";
 import { followFinal } from "../src/ccd-send.ts";
 import { transactionHash } from "../src/ccd-sign.ts";
@@ -56,6 +61,9 @@ import { transactionHash } from "../src/ccd-sign.ts";
 const ALICE = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE"; // 0x11 x 32
 const BOB = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA"; // 0x22 x 32
 const APPROVER = "3LJ1gLe2K1fxnVr66YbkBijJLYGBSp3wmV8VadGzb1TzcXNtAV"; // 0x33 x 32, the "typical" view's
+// The "typical" view's agent is BOB, and its owner ALICE.
+const SELLER = AccountAddress.fromBuffer(Buffer.alloc(32, 0x44)).address;
+const REGISTRY = { index: 12802n, subindex: 0n };
 const GUARD = { index: 1n, subindex: 7n };
 const TESTNET_GENESIS = "4221332d34e1694168c2a0c0b3fd0f27b0f8c2a1b8e3d4f5a6b7c8d9e0f1a2b3";
 const MAINNET_GENESIS = "9dd9ca4d19e9393877d2c44b70f89acbfc0883c2243e5eeaecc0d1cd0503f478";
@@ -130,6 +138,67 @@ const viewBytes = (paused = false) => {
   b[32 * 3 + 16 + 24] = paused ? 1 : 0;
   return b;
 };
+
+// ---- Registry answers, built here and checked against testnet's ---------
+
+interface V {
+  id: bigint;
+  owner: string;
+  uri: string | null;
+  wallet: string | null;
+  registeredMs: bigint;
+  revoked: { atMs: bigint; reason: string | null } | null;
+  metadata: [string, Buffer][];
+}
+const lenPrefixed = (b: Buffer) => {
+  const n = Buffer.alloc(4);
+  n.writeUInt32LE(b.length);
+  return Buffer.concat([n, b]);
+};
+const str = (text: string) => lenPrefixed(Buffer.from(text, "utf8"));
+const some = (b: Buffer | null) => (b === null ? Buffer.from([0]) : Buffer.concat([Buffer.from([1]), b]));
+const agentViewBytes = (v: V) => {
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(v.metadata.length);
+  return Buffer.concat([
+    Buffer.from([1, 8]),
+    u64(v.id),
+    addr(v.owner),
+    some(v.uri === null ? null : str(v.uri)),
+    Buffer.from([0, 0]), // no metadata hash, no external reference
+    some(v.wallet === null ? null : addr(v.wallet)),
+    Buffer.from([v.revoked === null ? 0 : 1]),
+    u64(v.registeredMs),
+    some(v.revoked === null ? null : u64(v.revoked.atMs)),
+    some(v.revoked?.reason == null ? null : str(v.revoked.reason)),
+    count,
+    ...v.metadata.map(([k, value]) => Buffer.concat([str(k), lenPrefixed(value)])),
+  ]);
+};
+const REGISTERED_MS = BigInt(Date.parse("2026-11-25T02:33:05.593Z"));
+const DEMO: V = { id: 5n, owner: SELLER, uri: null, wallet: BOB, registeredMs: REGISTERED_MS, revoked: null, metadata: [["name", Buffer.from("Demo seller")]] };
+const testnetAgents = new Map(
+  readFileSync(new URL("../../concordium/vectors/agentof-testnet.txt", import.meta.url), "utf8")
+    .split("\n")
+    .filter((l) => l !== "" && !l.startsWith("#"))
+    .map((l) => [l.split(" ")[0], l.split(" ")[1]] as const),
+);
+const entryOf = (v: V) => parseAgentOf(agentViewBytes(v))!;
+
+test("the registry answers built here are testnet's", () => {
+  const seller = "38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj";
+  assert.equal(
+    agentViewBytes({ id: 1491n, owner: seller, uri: null, wallet: seller, registeredMs: REGISTERED_MS, revoked: null, metadata: [["name", Buffer.from("concordium-spend-guard demo seller")]] }).toString("hex"),
+    testnetAgents.get("1491"),
+  );
+  const a11 = parseAgentOf(Buffer.from(testnetAgents.get("11")!, "hex"))!;
+  assert.ok(a11.revokedAtMs !== null);
+  const rebuilt = agentViewBytes({ id: 11n, owner: a11.owner, uri: a11.agentUri, wallet: a11.wallet, registeredMs: a11.registeredAtMs, revoked: { atMs: a11.revokedAtMs, reason: a11.revocationReason }, metadata: [] });
+  // 11 has a metadata hash, which the builder leaves out: compare around it.
+  const real = Buffer.from(testnetAgents.get("11")!, "hex");
+  const hashAt = 1 + 1 + 8 + 32 + 1 + 4 + a11.agentUri!.length;
+  assert.equal(Buffer.concat([real.subarray(0, hashAt), real.subarray(hashAt + 33)]).toString("hex"), Buffer.concat([rebuilt.subarray(0, hashAt), rebuilt.subarray(hashAt + 1)]).toString("hex"));
+});
 
 test("the bytes built here are the guard's", () => {
   const above: P = { id: (1n << 53n) + 1n, agent: 256n, payTo: ALICE, amount: 1n, reference: Buffer.alloc(32), expiresMs: 1_795_003_600_123 };
@@ -275,26 +344,126 @@ const heldTypical = async (reason: keyof typeof HOLD = "AboveThreshold", p: P = 
   return h;
 };
 
-test("the approver sees every field of the payment, and the hash the agent's tool printed", async () => {
+const ROLES = { agent: BOB, approver: APPROVER };
+const demoPayee = (v: Partial<V> = {}, identity: string | null = 'issued by identity provider 0, "Concordium testnet IP"'): Payee => ({
+  kind: "entry",
+  entry: entryOf({ ...DEMO, ...v }),
+  identity,
+});
+
+test("the approver sees every field of the payment, who the payee is, and the hash the agent's tool printed", async () => {
   const held = await heldTypical();
   const hash = payloadHash(schema, GUARD, held.payload);
-  assert.deepEqual(describeHeld(GUARD, { index: 12802n, subindex: 0n }, held, hash), [
+  assert.deepEqual(describeHeld(GUARD, REGISTRY, held, hash, demoPayee(), ROLES), [
     "Guard      <1,7> (from your config)",
     `Request    258, held for AboveThreshold at ${new Date(CHAIN_MS - 5_000).toISOString()}`,
     "Pay        1.5 CCD",
     "           1500000 microCCD",
     `To         ${BOB}`,
     "Payee      agent 5 in the registry <12802,0>",
+    '  name     "Demo seller" (set by its owner: anyone can register any name)',
+    `  owner    ${SELLER}`,
+    '  identity issued by identity provider 0, "Concordium testnet IP"',
+    `  wallet   ${BOB}`,
+    "  status   Active, registered 2026-11-25T02:33:05.593Z",
+    "  URI      none",
     `Reference  ${"ab".repeat(32)}`,
     `Expires    ${new Date(EXPIRES_MS).toISOString()}`,
     `Hash       ${hash}`,
   ]);
   const agent256 = await heldTypical("DailyCap", { ...TYPICAL, agent: 256n, amount: 1n });
-  assert.match(describeHeld(GUARD, { index: 12802n, subindex: 0n }, agent256, hash)[5], /agent 256 /);
-  assert.match(describeHeld(GUARD, { index: 12802n, subindex: 0n }, agent256, hash)[2], /0\.000001 CCD/);
-  assert.equal(listLine(held, CHAIN_MS), `258  1.5 CCD to agent 5 (${BOB}), AboveThreshold, expires ${new Date(EXPIRES_MS).toISOString()}`);
-  assert.match(listLine(held, EXPIRES_MS), / \(expired\)$/);
-  assert.doesNotMatch(listLine(held, EXPIRES_MS - 1), /expired\)/);
+  assert.match(describeHeld(GUARD, REGISTRY, agent256, hash, demoPayee(), ROLES)[5], /agent 256 /);
+  assert.match(describeHeld(GUARD, REGISTRY, agent256, hash, demoPayee(), ROLES)[2], /0\.000001 CCD/);
+  const none: Payee = { kind: "none" };
+  assert.equal(listLine(held, CHAIN_MS, demoPayee()), `258  1.5 CCD to agent 5 "Demo seller" (${BOB}), AboveThreshold, expires ${new Date(EXPIRES_MS).toISOString()}`);
+  assert.equal(listLine(held, CHAIN_MS, none), `258  1.5 CCD to agent 5 (not in the registry) (${BOB}), AboveThreshold, expires ${new Date(EXPIRES_MS).toISOString()}`);
+  assert.match(listLine(held, CHAIN_MS, { kind: "unreadable", why: "x" }), /to agent 5 \(registry entry unreadable\) \(/);
+  assert.match(listLine(held, CHAIN_MS, demoPayee({ metadata: [] })), /to agent 5 \(3Cn4s/);
+  assert.match(listLine(held, CHAIN_MS, demoPayee({ revoked: { atMs: 1n, reason: null } })), /to agent 5 "Demo seller" \(revoked\) \(/);
+  assert.match(listLine(held, CHAIN_MS, demoPayee({ metadata: [["name", Buffer.from("n".repeat(41))]] })), new RegExp(`"${"n".repeat(40)}" and 1 more characters \\(`));
+  assert.match(listLine(held, CHAIN_MS, demoPayee()), / AboveThreshold, expires [^ ]+$/);
+  assert.match(listLine(held, EXPIRES_MS, none), / \(expired\)$/);
+  assert.doesNotMatch(listLine(held, EXPIRES_MS - 1, none), /expired\)/);
+});
+
+test("what in the registry entry should stop a person is said, above the question", () => {
+  const lines = (p: Payee, payTo = BOB, roles = ROLES) => payeeLines(p, payTo, roles);
+  const warnings = (p: Payee, payTo = BOB, roles = ROLES) => lines(p, payTo, roles).filter((l) => l.startsWith("  WARNING  "));
+  assert.deepEqual(warnings(demoPayee()), []);
+  assert.deepEqual(lines({ kind: "none" }), ["  WARNING  not in the registry: the guard will refuse this payment"]);
+  assert.deepEqual(lines({ kind: "unreadable", why: "agentOf: out of energy" }), ["  WARNING  its registry entry can't be read: agentOf: out of energy"]);
+  assert.deepEqual(warnings(demoPayee({ revoked: { atMs: REGISTERED_MS + 1000n, reason: "key\nleaked" } })), [
+    '  WARNING  revoked at 2026-11-25T02:33:06.593Z ("key\\nleaked"): the guard will refuse this payment',
+  ]);
+  assert.deepEqual(warnings(demoPayee({ revoked: { atMs: 0n, reason: null } })), ["  WARNING  revoked at 1970-01-01T00:00:00.000Z: the guard will refuse this payment"]);
+  assert.match(lines(demoPayee({ revoked: { atMs: 0n, reason: null } })).join("\n"), /  status   Revoked, registered/);
+  assert.deepEqual(warnings(demoPayee({ wallet: null })), ["  WARNING  it has no wallet: the guard will refuse this payment"]);
+  assert.ok(lines(demoPayee({ wallet: null })).includes("  wallet   none"));
+  assert.deepEqual(warnings(demoPayee(), ALICE), ["  WARNING  its wallet is not the To account: the guard will refuse this payment"]);
+  // An alias of To is another address to the guard, which compares exactly.
+  const alias = addr(BOB);
+  alias[31] ^= 1;
+  assert.deepEqual(warnings(demoPayee(), AccountAddress.fromBuffer(alias).address), ["  WARNING  its wallet is not the To account: the guard will refuse this payment"]);
+  // Registered by the guard's own agent (or an alias of it): the guard pays
+  // it, so only the person can stop it.
+  assert.deepEqual(warnings(demoPayee({ owner: BOB })), ["  WARNING  it was registered by the guard's own agent account"]);
+  assert.deepEqual(warnings(demoPayee({ owner: AccountAddress.fromBuffer(alias).address })), ["  WARNING  it was registered by the guard's own agent account"]);
+  // The approver's own agent, under any alias.
+  const mine = addr(APPROVER);
+  mine[30] ^= 1;
+  assert.ok(lines(demoPayee({ owner: AccountAddress.fromBuffer(mine).address })).includes(`  owner    ${AccountAddress.fromBuffer(mine).address} (your account)`));
+  assert.ok(lines(demoPayee()).includes(`  owner    ${SELLER}`));
+  // Nothing about identity when it wasn't looked up.
+  assert.ok(!lines(demoPayee({}, null)).some((l) => l.startsWith("  identity")));
+  // Every name, escaped, up to three; none; a URI, escaped and cut.
+  assert.equal(lines(demoPayee({ metadata: [["name", Buffer.from("A")], ["name", Buffer.from("B\u202e")]] }))[0], '  name     "A", "B\\u202e" (set by its owner: anyone can register any name)');
+  const crowd = (n: number) => demoPayee({ metadata: Array.from({ length: n }, (_, i) => ["name", Buffer.from(`n${i}`)] as [string, Buffer]) });
+  assert.equal(lines(crowd(3))[0], '  name     "n0", "n1", "n2" (set by its owner: anyone can register any name)');
+  assert.equal(lines(crowd(500))[0], '  name     "n0", "n1", "n2" and 497 more names (set by its owner: anyone can register any name)');
+  assert.equal(lines(demoPayee({ metadata: [["Name", Buffer.from("A")]] }))[0], "  name     none given");
+  assert.ok(lines(demoPayee({ uri: '<script src="x">' })).includes('  URI      "<script src=\\"x\\">"'));
+  assert.ok(lines(demoPayee({ uri: "u".repeat(100) })).includes(`  URI      "${"u".repeat(80)}" and 20 more characters`));
+  // No line from the registry can start a line of its own.
+  for (const line of lines(demoPayee({ uri: "a\nb\rc", metadata: [["name", Buffer.from("x\ny")]], revoked: { atMs: 0n, reason: "r\n" } }))) {
+    assert.ok(!/[\n\r]/.test(line), line);
+  }
+});
+
+test("the payee is read from the registry exactly, and what can't be read says why", async () => {
+  const node = (answer: Invoked | Error, ips: number[] = [0]) =>
+    ({
+      agentOf: async () => {
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+      accountInfo: async (a: string) => accountInfo(a, approverKey.pub, ips),
+      identityProviders: async () => new Map([[0, "Concordium testnet IP"], [3, "Digital Trust Solutions TestNet"]]),
+    }) as unknown as ApproverNode;
+  const entry = await readPayee(node(ok(agentViewBytes(DEMO))), REGISTRY, 5n, true);
+  assert.deepEqual(entry, demoPayee());
+  assert.deepEqual(await readPayee(node(ok(agentViewBytes(DEMO))), REGISTRY, 5n, false), demoPayee({}, null));
+  assert.deepEqual(await readPayee(node(ok(Buffer.from([0]))), REGISTRY, 5n, true), { kind: "none" });
+  assert.deepEqual(await readPayee(node({ kind: "reject", code: -7200, returnValue: null }), REGISTRY, 5n, true), { kind: "none" });
+  assert.deepEqual(await readPayee(node({ kind: "reject", code: -7201, returnValue: null }), REGISTRY, 5n, true), { kind: "unreadable", why: "the registry refused agentOf (code -7201)" });
+  assert.deepEqual(await readPayee(node({ kind: "failed", why: "out\nof energy" }), REGISTRY, 5n, true), { kind: "unreadable", why: "agentOf: out\\nof energy" });
+  assert.deepEqual(await readPayee(node(new Error("UNAVAILABLE")), REGISTRY, 5n, true), { kind: "unreadable", why: "the registry didn't answer (UNAVAILABLE)" });
+  assert.deepEqual(await readPayee(node(ok(Buffer.concat([agentViewBytes(DEMO), Buffer.from([0])]))), REGISTRY, 5n, true), {
+    kind: "unreadable",
+    why: "the registry's answer: 1 bytes after the answer",
+  });
+  assert.deepEqual(await readPayee(node(ok(agentViewBytes({ ...DEMO, id: 6n }))), REGISTRY, 5n, true), { kind: "unreadable", why: "the registry answered for agent 6" });
+
+  // The owner's identity: every provider of its credentials, once, in order.
+  assert.equal(await ownerIdentity(node(ok(Buffer.from([0])), [3, 0, 3]), SELLER), 'issued by identity provider 0, "Concordium testnet IP"; 3, "Digital Trust Solutions TestNet"');
+  assert.equal(await ownerIdentity(node(ok(Buffer.from([0])), [7]), SELLER), "issued by identity provider 7");
+  assert.equal(await ownerIdentity(node(ok(Buffer.from([0])), []), SELLER), "unreadable: the account has no credentials");
+  for (const bad of [-1, 1.5, Number.NaN]) {
+    assert.equal(await ownerIdentity(node(ok(Buffer.from([0])), [bad]), SELLER), "unreadable: a credential's identity provider is not a number");
+  }
+  const lost = { accountInfo: async () => Promise.reject(new Error("NOT_FOUND\u001b[2J")) } as unknown as ApproverNode;
+  assert.equal(await ownerIdentity(lost, SELLER), "unreadable: NOT_FOUND\\u001b[2J");
+  const named = { accountInfo: async (a: string) => accountInfo(a, approverKey.pub), identityProviders: async () => new Map([[0, "IP\nfake line"]]) } as unknown as ApproverNode;
+  assert.equal(await ownerIdentity(named, SELLER), 'issued by identity provider 0, "IP\\nfake line"');
 });
 
 // ---- What a sent transaction did -------------------------------------------
@@ -346,13 +515,13 @@ function key() {
 }
 const approverKey = key();
 
-function accountInfo(address: string, pub: string) {
+function accountInfo(address: string, pub: string, ips: number[] = [0]) {
   return {
     accountAddress: AccountAddress.fromBase58(address),
     accountThreshold: 1,
-    accountCredentials: {
-      0: { value: { contents: { credentialPublicKeys: { threshold: 1, keys: { 0: { schemeId: "Ed25519", verifyKey: pub } } } } } },
-    },
+    accountCredentials: Object.fromEntries(
+      ips.map((ip, i) => [i, { value: { contents: { ipIdentity: ip, credentialPublicKeys: { threshold: 1, keys: { 0: { schemeId: "Ed25519", verifyKey: pub } } } } } }]),
+    ),
   } as never;
 }
 
@@ -417,6 +586,8 @@ interface Opts {
   status?: (hash: string, entrypoint: string) => Promise<ItemStatus>;
   events?: string[];
   chainMs?: number;
+  /** The registry's answer for the payee; DEMO's entry by default. */
+  agentOf?: Invoked | (() => Promise<Invoked>);
 }
 
 function world(o: Opts = {}) {
@@ -457,6 +628,15 @@ function world(o: Opts = {}) {
     accountInfo: async (a) => {
       log.push(`accountInfo ${a}`);
       return accountInfo(a, approverKey.pub);
+    },
+    async agentOf(registry, id) {
+      log.push(`agentOf <${registry.index},${registry.subindex}> ${id}`);
+      if (typeof o.agentOf === "function") return o.agentOf();
+      return o.agentOf ?? ok(agentViewBytes({ ...DEMO, id }));
+    },
+    async identityProviders() {
+      log.push("identityProviders");
+      return new Map([[0, "Concordium testnet IP"]]);
     },
     nextNonce: async () => o.nonce ?? { nonce: 9n, allFinal: true },
     async submit(tx) {
@@ -516,11 +696,91 @@ test("approve: shown, dry-run, typed back, dry-run again, signed, read from even
   assert.equal(tx.version, 0);
   assert.equal(hash, await expectedHash("approve", payloadBytes(TYPICAL)));
   assert.notEqual(hash, await expectedHash("approve", payloadBytes(TYPICAL), key().hex));
-  // The order: view, viewPending, two dry runs, the key's check, then submit.
+  // The order: view, viewPending, the payee's entry and its owner's
+  // identity, two dry runs, the key's check, then submit.
   assert.deepEqual(
     w.log.filter((l) => !l.startsWith("status")),
-    [`invoke view as nobody`, `invoke viewPending as nobody`, `invoke approve as ${APPROVER}`, `invoke approve as ${APPROVER}`, `accountInfo ${APPROVER}`, "submit approve"],
+    [
+      `invoke view as nobody`,
+      `invoke viewPending as nobody`,
+      "agentOf <12802,0> 5",
+      `accountInfo ${SELLER}`,
+      "identityProviders",
+      `invoke approve as ${APPROVER}`,
+      `invoke approve as ${APPROVER}`,
+      "agentOf <12802,0> 5",
+      `accountInfo ${APPROVER}`,
+      "submit approve",
+    ],
   );
+  // Who the payee is comes before the question.
+  const at = (prefix: string) => w.out.findIndex((l) => l.startsWith(prefix));
+  assert.ok(at('  name     "Demo seller"') > at("Payee      agent 5 in the registry <12802,0>"));
+  assert.ok(at("  identity issued by identity provider 0") > 0);
+});
+
+test("approve: a payee whose entry can't be read is never asked about", async () => {
+  for (const agentOf of [
+    { kind: "failed", why: "out of energy" } as Invoked,
+    { kind: "reject", code: -1, returnValue: null } as Invoked,
+    ok(Buffer.from([2])),
+    ok(agentViewBytes({ ...DEMO, id: 6n })),
+    () => Promise.reject(new Error("UNAVAILABLE")),
+  ]) {
+    const w = world({ agentOf });
+    await assert.rejects(runApprover(["258"], w.deps), /the payee's registry entry can't be read \(.+\), so nothing was asked: try again later/);
+    assert.deepEqual(w.asked, []);
+    assert.equal(w.signerCalls(), 0);
+    assert.ok(!w.log.some((l) => l.startsWith("invoke approve")), "not even a dry run");
+    assert.ok(w.out.some((l) => l.startsWith("  WARNING  its registry entry can't be read: ")));
+  }
+});
+
+test("approve: what the entry warns of is shown, and the guard's dry run still decides", async () => {
+  // Not registered: the warning, then the guard's own refusal stops it.
+  const gone = world({ agentOf: ok(Buffer.from([0])), dry: [ok(outcome.refused(258n, REFUSAL.indexOf("PayeeNotRegistered")))] });
+  await assert.rejects(runApprover(["258"], gone.deps), /refuse it now \(PayeeNotRegistered\)/);
+  assert.ok(gone.out.includes("  WARNING  not in the registry: the guard will refuse this payment"));
+  assert.deepEqual(gone.asked, []);
+  // Registered by the guard's own agent: the guard would pay, so the
+  // person is asked, with the warning right above the question.
+  const own = world({ agentOf: ok(agentViewBytes({ ...DEMO, owner: BOB })), typed: "no" });
+  assert.equal(await runApprover(["258"], own.deps), 1);
+  assert.ok(own.out.includes("  WARNING  it was registered by the guard's own agent account"));
+  assert.equal(own.asked.length, 1);
+  assert.equal(own.signerCalls(), 0);
+});
+
+test("approve: an entry that changes while the person decides stops it before signing", async () => {
+  const answers = (second: Invoked) => {
+    let n = 0;
+    return async () => (n++ === 0 ? ok(agentViewBytes(DEMO)) : second);
+  };
+  const changes: Invoked[] = [
+    ok(agentViewBytes({ ...DEMO, metadata: [["name", Buffer.from("Demo sel1er")]] })),
+    ok(agentViewBytes({ ...DEMO, owner: ALICE })),
+    ok(agentViewBytes({ ...DEMO, uri: "https://x" })),
+    ok(agentViewBytes({ ...DEMO, registeredMs: REGISTERED_MS + 1n })),
+    ok(agentViewBytes({ ...DEMO, metadata: [["name", Buffer.from("Demo seller")], ["topic", Buffer.from("x")]] })),
+    ok(Buffer.from([0])),
+    { kind: "failed", why: "down" },
+  ];
+  for (const second of changes) {
+    const w = world({ agentOf: answers(second) });
+    await assert.rejects(runApprover(["258"], w.deps), /entry changed while you were deciding, so nothing was signed/);
+    assert.equal(w.asked.length, 1);
+    assert.equal(w.signerCalls(), 0);
+    assert.equal(w.submitted.length, 0);
+  }
+  const same = world({ agentOf: answers(ok(agentViewBytes(DEMO))) });
+  assert.equal(await runApprover(["258"], same.deps), 0);
+});
+
+test("reject: a payee whose entry can't be read can still be dropped", async () => {
+  const w = world({ agentOf: { kind: "failed", why: "down" }, events: [event.rejected(258n, APPROVER)] });
+  assert.equal(await runApprover(["reject", "258"], w.deps), 0);
+  assert.ok(w.out.includes("  WARNING  its registry entry can't be read: agentOf: down"));
+  assert.match(w.out.at(-1)!, /^Rejected: the guard dropped it without paying/);
 });
 
 test("anything but the request number typed back stops before the key is read", async () => {
@@ -678,9 +938,17 @@ test("list: every held request, read one by one, without a key", async () => {
   const w = world({ list: [258n, 300n], paused: true });
   assert.equal(await runApprover(["list"], w.deps), 0);
   assert.equal(w.out[0], "2 held by <1,7> (paused: approvals wait)");
-  assert.match(w.out[1], /^258  1\.5 CCD to agent 5/);
+  assert.match(w.out[1], /^258  1\.5 CCD to agent 5 "Demo seller" \(/);
+  assert.match(w.out[2], /^300  1\.5 CCD to agent 5 "Demo seller" \(/);
   assert.equal(w.signerCalls(), 0);
   assert.equal(w.asked.length, 0);
+  // One registry read per request, and no identity lookups for a list.
+  assert.equal(w.log.filter((l) => l === "agentOf <12802,0> 5").length, 2);
+  assert.ok(!w.log.some((l) => l.startsWith("accountInfo") || l === "identityProviders"));
+
+  const unreadable = world({ list: [258n], agentOf: { kind: "failed", why: "down" } });
+  assert.equal(await runApprover(["list"], unreadable.deps), 0);
+  assert.match(unreadable.out[1], /to agent 5 \(registry entry unreadable\)/);
 
   const none = world({ list: [] });
   assert.equal(await runApprover(["list"], none.deps), 0);
@@ -702,6 +970,49 @@ test("followFinal reads a summary only from the sender and entrypoint it was giv
   assert.equal((await f(APPROVER, "approve", s)).kind, "final");
   assert.deepEqual(await f(BOB, "approve", s), { kind: "unknown", why: "the transaction under our hash is another account's", tx_hash: "ab".repeat(32) });
   assert.equal((await f(APPROVER, "pay", s)).kind, "unknown");
+});
+
+test("the gRPC adapter asks the registry the guard names, under the instance's own contract name", async () => {
+  const calls: string[] = [];
+  const registryAt = ContractAddress.create(12802n, 0n);
+  const client = (name: string, result: unknown) =>
+    ({
+      getInstanceInfo: async (a: ContractAddress.Type) => {
+        calls.push(`instance <${a.index},${a.subindex}>`);
+        return { name: { value: name } };
+      },
+      invokeContract: async (c: { contract: ContractAddress.Type; method: ReceiveName.Type; parameter: Parameter.Type; invoker?: unknown }) => {
+        calls.push(`invoke <${c.contract.index},${c.contract.subindex}> ${c.method.value} ${Parameter.toHexString(c.parameter)} ${c.invoker === undefined ? "as nobody" : "as someone"}`);
+        return result;
+      },
+    }) as never;
+  const bytes = agentViewBytes(DEMO);
+  const success = { tag: "success", usedEnergy: Energy.create(600n), returnValue: { buffer: bytes } };
+  const answer = await registryAgentOf(client("init_CIS-8004", { ...success, returnValue: (await import("@concordium/web-sdk")).ReturnValue.fromBuffer(bytes) }), REGISTRY, 5n);
+  assert.deepEqual(answer, ok(bytes));
+  assert.deepEqual(calls, ["instance <12802,0>", "invoke <12802,0> CIS-8004.agentOf 080500000000000000 as nobody"]);
+
+  const rejected = (address: ContractAddress.Type, receive: string, code: number) => ({
+    tag: "failure",
+    usedEnergy: Energy.create(600n),
+    reason: { tag: RejectReasonTag.RejectedReceive, contractAddress: address, receiveName: ReceiveName.fromString(receive), rejectReason: code, parameter: Parameter.empty() },
+  });
+  assert.deepEqual(await registryAgentOf(client("init_CIS-8004", rejected(registryAt, "CIS-8004.agentOf", -7200)), REGISTRY, 5n), { kind: "reject", code: -7200, returnValue: null });
+  // A rejection from somewhere else is not the registry's answer.
+  assert.equal((await registryAgentOf(client("init_CIS-8004", rejected(ContractAddress.create(1n, 0n), "CIS-8004.agentOf", -7200)), REGISTRY, 5n)).kind, "failed");
+  assert.equal((await registryAgentOf(client("init_CIS-8004", rejected(registryAt, "CIS-8004.view", -7200)), REGISTRY, 5n)).kind, "failed");
+  assert.deepEqual(await registryAgentOf(client("CIS-8004", success), REGISTRY, 5n), { kind: "failed", why: "the registry's instance is named CIS-8004" });
+
+  const ips = grpcApproverNode(
+    {
+      async *getIdentityProviders() {
+        yield { ipIdentity: 0, ipDescription: { name: "Concordium testnet IP" } };
+        yield { ipIdentity: 3, ipDescription: { name: "Digital Trust Solutions TestNet" } };
+      },
+    } as never,
+    GUARD,
+  );
+  assert.deepEqual(await ips.identityProviders(), new Map([[0, "Concordium testnet IP"], [3, "Digital Trust Solutions TestNet"]]));
 });
 
 test("the gRPC adapter gives the node's own hash for a submission", async () => {

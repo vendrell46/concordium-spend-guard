@@ -13,11 +13,20 @@
 // registry again when it runs the approval; the dry run here only shows the
 // human what it will decide.
 //
+// The payee is shown as the registry has it: the entry's name, its owner
+// and the identity provider behind the owner's account, its wallet and its
+// status, read from the registry the guard trusts (from the guard, not the
+// agent). The name is the owner's own claim, since anyone can register; the
+// screen says so, and every string from the registry is escaped and cut
+// short. An approval stops when the entry can't be read: no one approves a
+// payee they can't see. After the person answers, the entry is read again,
+// and any change stops it.
+//
 // Unlike nsg-approve, which hands over to near CLI to sign, this tool signs:
 // Concordium has no CLI the demo can rely on to show a contract parameter.
 // So nothing is signed until the human types the request number back, and
-// the key comes from a file only its owner can read, on the approver's
-// machine. The agent's process never has it.
+// the key comes from CSG_APPROVER_KEY or a file only its owner can read, on
+// the approver's machine. The agent's process never has it.
 //
 // Nothing throws once the signed transaction has left the process: from
 // then on every failure is reported, because the payment may have happened.
@@ -51,10 +60,11 @@ import {
   payloadHash,
 } from "./ccd-guard.ts";
 import { contractAddress, nodeSettings } from "./ccd-main.ts";
-import { type CcdSubmission, type GuardAddress, type GuardNode, chainOf } from "./ccd-node.ts";
+import { type CcdSubmission, type GuardAddress, type GuardNode, type Invoked, chainOf } from "./ccd-node.ts";
 import { type GuardEvent, type HeldRequest, CCD_DECIMALS, decodeEvent, errorName, eventType, guardConfig, heldRequest } from "./ccd-pay.ts";
+import { type AgentEntry, AGENT_NOT_FOUND, names, parseAgentOf, shown, shownTime } from "./ccd-registry.ts";
 import { type ItemStatus, FINALITY_MARGIN_MS, POLL_MS, followFinal } from "./ccd-send.ts";
-import { transactionHash } from "./ccd-sign.ts";
+import { sameAccount, transactionHash } from "./ccd-sign.ts";
 import { plain, printable } from "./display.ts";
 import { withDeadline } from "./pay.ts";
 
@@ -213,6 +223,10 @@ export interface ApproverNode {
   guard: GuardNode;
   genesisHex(): Promise<string>;
   accountInfo(address: string): Promise<AccountInfo>;
+  /** The registry's `agentOf` for one agent, read-only, as no one. */
+  agentOf(registry: GuardAddress, id: bigint): Promise<Invoked>;
+  /** Identity provider number to its name, as the node lists them. */
+  identityProviders(): Promise<Map<number, string>>;
   nextNonce(account: string): Promise<{ nonce: bigint; allFinal: boolean }>;
   /** Submits; the hash the node took it under. */
   submit(transaction: Transaction.Finalized): Promise<string>;
@@ -268,11 +282,137 @@ function referenceHex(payload: PaymentPayloadJson): string {
   return Buffer.from(payload.reference).toString("hex");
 }
 
+/** The payee as the registry has it. `identity` is the line about the
+ * owner's identity providers, or null when it wasn't looked up. */
+export type Payee =
+  | { kind: "entry"; entry: AgentEntry; identity: string | null }
+  | { kind: "none" }
+  | { kind: "unreadable"; why: string };
+
+/** Who issued the identity behind an account: its credentials' identity
+ * providers, by number and by the node's name for them. Never throws. */
+export async function ownerIdentity(node: ApproverNode, owner: string): Promise<string> {
+  try {
+    const info = await node.accountInfo(owner);
+    const ips = new Set<number>();
+    for (const c of Object.values(info.accountCredentials)) {
+      const ip = c.value.contents.ipIdentity;
+      if (!Number.isSafeInteger(ip) || ip < 0) {
+        throw new Error("a credential's identity provider is not a number");
+      }
+      ips.add(ip);
+    }
+    if (ips.size === 0) {
+      return "unreadable: the account has no credentials";
+    }
+    const known = await node.identityProviders();
+    const each = [...ips].sort((a, b) => a - b).map((ip) => {
+      const name = known.get(ip);
+      return name === undefined ? `${ip}` : `${ip}, ${shown(name)}`;
+    });
+    return `issued by identity provider ${each.join("; ")}`;
+  } catch (e) {
+    return `unreadable: ${plain((e as Error).message)}`;
+  }
+}
+
+/** Agent `id`'s entry in `registry`, read exactly. Never throws: what can't
+ * be read is `unreadable`, with why. */
+export async function readPayee(node: ApproverNode, registry: GuardAddress, id: bigint, withIdentity: boolean): Promise<Payee> {
+  let answer: Invoked;
+  try {
+    answer = await node.agentOf(registry, id);
+  } catch (e) {
+    return { kind: "unreadable", why: `the registry didn't answer (${plain((e as Error).message)})` };
+  }
+  if (answer.kind === "reject") {
+    return answer.code === AGENT_NOT_FOUND ? { kind: "none" } : { kind: "unreadable", why: `the registry refused agentOf (code ${answer.code})` };
+  }
+  if (answer.kind === "failed") {
+    return { kind: "unreadable", why: `agentOf: ${plain(answer.why)}` };
+  }
+  let entry: AgentEntry | null;
+  try {
+    entry = parseAgentOf(answer.returnValue);
+  } catch (e) {
+    return { kind: "unreadable", why: `the registry's answer: ${plain((e as Error).message)}` };
+  }
+  if (entry === null) {
+    return { kind: "none" };
+  }
+  if (entry.tokenId !== id) {
+    return { kind: "unreadable", why: `the registry answered for agent ${entry.tokenId}` };
+  }
+  return { kind: "entry", entry, identity: withIdentity ? await ownerIdentity(node, entry.owner) : null };
+}
+
+const REFUSES = "the guard will refuse this payment";
+/** At most this many names are shown, so a crowded entry can't push the
+ * warnings below it off the screen. */
+export const NAMES_SHOWN = 3;
+
+/** One entry, field by field, as text: equal exactly when the registry's
+ * bytes were. */
+function entryKey(e: AgentEntry): string {
+  return JSON.stringify(e, (_k, v: unknown) =>
+    typeof v === "bigint" ? `${v}n` : v instanceof Uint8Array ? Buffer.from(v).toString("hex") : v,
+  );
+}
+
+/** Whether the registry still says, field for field, what was shown. */
+export function samePayee(shownPayee: Payee, now: Payee): boolean {
+  return shownPayee.kind === "entry" && now.kind === "entry" && entryKey(shownPayee.entry) === entryKey(now.entry);
+}
+
+/** The lines under `Payee`: the entry, then what in it should stop a
+ * person. `roles` are the guard's agent and the approver, for marking them. */
+export function payeeLines(payee: Payee, payTo: string, roles: { agent: string; approver: string }): string[] {
+  if (payee.kind === "none") {
+    return [`  WARNING  not in the registry: ${REFUSES}`];
+  }
+  if (payee.kind === "unreadable") {
+    return [`  WARNING  its registry entry can't be read: ${payee.why}`];
+  }
+  const e = payee.entry;
+  const given = names(e);
+  const more = given.length > NAMES_SHOWN ? ` and ${given.length - NAMES_SHOWN} more names` : "";
+  const lines = [
+    given.length === 0
+      ? "  name     none given"
+      : `  name     ${given.slice(0, NAMES_SHOWN).map((n) => shown(n)).join(", ")}${more} (set by its owner: anyone can register any name)`,
+    `  owner    ${e.owner}${sameAccount(e.owner, roles.approver) ? " (your account)" : ""}`,
+  ];
+  if (payee.identity !== null) {
+    lines.push(`  identity ${payee.identity}`);
+  }
+  lines.push(
+    `  wallet   ${e.wallet ?? "none"}`,
+    `  status   ${e.status}, registered ${shownTime(e.registeredAtMs)}`,
+    `  URI      ${e.agentUri === null ? "none" : shown(e.agentUri)}`,
+  );
+  if (e.status !== "Active") {
+    const at = e.revokedAtMs === null ? "" : ` at ${shownTime(e.revokedAtMs)}`;
+    const why = e.revocationReason === null ? "" : ` (${shown(e.revocationReason)})`;
+    lines.push(`  WARNING  revoked${at}${why}: ${REFUSES}`);
+  }
+  if (e.wallet === null) {
+    lines.push(`  WARNING  it has no wallet: ${REFUSES}`);
+  } else if (e.wallet !== payTo) {
+    lines.push(`  WARNING  its wallet is not the To account: ${REFUSES}`);
+  }
+  if (sameAccount(e.owner, roles.agent)) {
+    lines.push("  WARNING  it was registered by the guard's own agent account");
+  }
+  return lines;
+}
+
 export function describeHeld(
   guard: GuardAddress,
   registry: GuardAddress,
   held: HeldRequest,
   hash: string,
+  payee: Payee,
+  roles: { agent: string; approver: string },
 ): string[] {
   const p = held.payload;
   return [
@@ -282,17 +422,33 @@ export function describeHeld(
     `           ${p.amount} microCCD`,
     `To         ${p.pay_to}`,
     `Payee      agent ${agentOf(p)} in the registry <${registry.index},${registry.subindex}>`,
+    ...payeeLines(payee, p.pay_to, roles),
     `Reference  ${referenceHex(p)}`,
     `Expires    ${iso(p.expires_at)}`,
     `Hash       ${hash}`,
   ];
 }
 
+/** How many characters of a name a line of `list` shows. */
+const LIST_NAME_MAX = 40;
+
+function listPayee(payee: Payee): string {
+  if (payee.kind === "none") {
+    return " (not in the registry)";
+  }
+  if (payee.kind === "unreadable") {
+    return " (registry entry unreadable)";
+  }
+  const given = names(payee.entry);
+  const revoked = payee.entry.status === "Active" ? "" : " (revoked)";
+  return `${given.length === 0 ? "" : ` ${shown(given[0], LIST_NAME_MAX)}`}${revoked}`;
+}
+
 /** One line of `list`. */
-export function listLine(held: HeldRequest, nowMs: number): string {
+export function listLine(held: HeldRequest, nowMs: number, payee: Payee): string {
   const p = held.payload;
   const expired = nowMs >= Date.parse(p.expires_at) ? " (expired)" : "";
-  return `${p.request_id}  ${ccd(p.amount)} to agent ${agentOf(p)} (${p.pay_to}), ${held.reason}, expires ${iso(p.expires_at)}${expired}`;
+  return `${p.request_id}  ${ccd(p.amount)} to agent ${agentOf(p)}${listPayee(payee)} (${p.pay_to}), ${held.reason}, expires ${iso(p.expires_at)}${expired}`;
 }
 
 /** What a rejection of `approve` or `reject` by the guard means for the
@@ -542,7 +698,7 @@ export async function runApprover(argv: string[], d: ApproveDeps): Promise<numbe
     out(`${ids.length} held by <${config.guard.index},${config.guard.subindex}>${guard.paused ? " (paused: approvals wait)" : ""}`);
     for (const id of ids) {
       const held = await heldRequest(node.guard, schema, id);
-      out(held === null ? `${id}  gone since the list was read` : listLine(held, nowMs));
+      out(held === null ? `${id}  gone since the list was read` : listLine(held, nowMs, await readPayee(node, guard.registry, agentOf(held.payload), false)));
     }
     return 0;
   }
@@ -553,7 +709,9 @@ export async function runApprover(argv: string[], d: ApproveDeps): Promise<numbe
     throw new Error(`the guard holds no request ${id}: it was paid, refused, rejected or expired, or never held`);
   }
   const expired = nowMs >= Date.parse(held.payload.expires_at);
-  for (const line of describeHeld(config.guard, guard.registry, held, payloadHash(schema, config.guard, held.payload))) {
+  const payee = await readPayee(node, guard.registry, agentOf(held.payload), true);
+  const roles = { agent: guard.agent, approver: config.approver };
+  for (const line of describeHeld(config.guard, guard.registry, held, payloadHash(schema, config.guard, held.payload), payee, roles)) {
     out(line);
   }
 
@@ -580,6 +738,9 @@ export async function runApprover(argv: string[], d: ApproveDeps): Promise<numbe
   if (guard.paused) {
     throw new Error("the guard is paused, so approvals wait until the owner unpauses it");
   }
+  if (payee.kind === "unreadable") {
+    throw new Error(`the payee's registry entry can't be read (${payee.why}), so nothing was asked: try again later`);
+  }
   await dryRunApprove(d, held);
   out("Dry run  the guard pays it if you approve now (it checks the registry and its caps again then)");
   out("");
@@ -589,8 +750,13 @@ export async function runApprover(argv: string[], d: ApproveDeps): Promise<numbe
     return 1;
   }
   // The person may have taken minutes: ask the guard again, so a fee isn't
-  // spent on an approval that can't pay.
+  // spent on an approval that can't pay, and the registry, so what they saw
+  // is still who is paid. (The guard checks only the wallet and the status
+  // when it runs; a name or an owner can change and still pay.)
   await dryRunApprove(d, held);
+  if (!samePayee(payee, await readPayee(node, guard.registry, agentOf(held.payload), false))) {
+    throw new Error("the payee's registry entry changed while you were deciding, so nothing was signed: run csg-approve again to see it now");
+  }
   const signer = await checkedSigner(d, genesis);
   const outcome = await send(d, signer, "approve", encodeParameter(schema, "approve", held.payload));
   return report(d, outcome, (events) => approveEnd(eventType(schema), events, held.payload)) ? 0 : 1;

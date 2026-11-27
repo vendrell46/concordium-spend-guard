@@ -199,8 +199,11 @@ The key comes from `CSG_APPROVER_KEY` (64 hex characters, removed from the envir
 
 - **The request number is the only thing taken from the agent's side.** The guard comes from the config and the payment from that guard (`viewPending`), so a compromised agent can't print a command that pays something else. `approve` sends back exactly the payload the guard stored, and the guard refuses any other (`PayloadMismatch`).
 - **It shows every field before anything is signed:** the amount in CCD and in microCCD, the account paid, the payee's agent id and registry, the reference, the expiry, and the payload hash. The hash is the one the agent's `pay` tool printed when the guard held it, so the two can be compared.
+- **It shows who the payee is, as the registry has it** ([`ccd-registry.ts`](../client/src/ccd-registry.ts)): the entry's name, its owner, the identity provider that issued the owner account's credentials, its wallet, its status and its URI. The registry is the one the guard names, not the agent. The entry is read byte for byte as the guard reads it (testnet's `Option<AgentView>` or the spec's bare form, no trailing bytes), against the same testnet vectors. Below it go warnings: not registered, revoked (with its reason), no wallet, a wallet that isn't the account paid, and an entry registered by the guard's own agent account. The guard refuses the first four itself. The last it would pay, so only the person can stop it.
+- **The name is a claim.** `register` is open to anyone, so the screen says the owner set it. Every string from the registry (names, the URI, a revocation reason) and from the node (identity provider names, errors) is shown JSON-quoted with everything outside printable ASCII escaped, so a newline, a terminal escape, a right-to-left override or a look-alike letter shows as an escape, not as text. Each is cut after 80 characters, and at most three names are shown, so a crowded entry can't push the warnings off the screen. Bytes that aren't UTF-8 are shown as hex. The URI is shown, never fetched.
+- **An approval stops when the entry can't be read** (the registry is down, answers for another agent, or answers in a shape the guard's parser would refuse): nobody approves a payee they can't see. `reject` still works then, and `list` marks the entry unreadable.
 - **It dry-runs the approval as the approver** and goes on only if the guard would pay exactly this payment now. Otherwise it says why and stops: the guard would refuse it (the registry or the policy changed; `reject` drops it), it expired, the guard is paused, or the guard holds less than the amount (the request waits for a top-up).
-- **Nothing is signed until the person types the request number back**, at a terminal: the tool refuses input from a pipe. Then it dry-runs again, since the person may have taken minutes, reads the key file, and checks that the key is a key of the approver's account on chain before it signs.
+- **Nothing is signed until the person types the request number back**, at a terminal: the tool refuses input from a pipe. Then it dry-runs again, since the person may have taken minutes, and reads the registry entry again: if any field differs from what was shown, it stops. The guard checks only the wallet and the status when it pays, so a changed name or owner would otherwise pay unseen. Then it reads the key, and checks that the key is a key of the approver's account on chain before it signs. A change in the seconds between that last read and the transaction running is still possible; the guard would catch a new wallet or a revocation, but not a new name.
 - **It reads the outcome from the transaction's events**, from our own node, by our own hash: exactly one event about this request, `Paid` in `Approved` mode to its payee for its amount with its reference, or `Refused`, or `Expired`. Anything else is `unknown`. After the submission nothing throws: a lost answer is followed by hash until the transaction's expiry plus 30 seconds.
 - **Running it again is safe.** An approved entry is gone, so a second run finds no request. A run while the first is still pending stops, because the approver's earlier transaction isn't final.
 - **It signs**, unlike near-spend-guard's `nsg-approve`, which hands over to near CLI. Concordium has no CLI the demo can rely on to show a contract parameter, so the confirmation is ours. The key never reaches the agent's process.
@@ -247,6 +250,27 @@ Each took 5 to 7 seconds from the tool call to the final outcome, read from our 
 
 The hash `csg-approve` showed for request 5 (`0917386b…07d5`) is the one the `pay` tool printed when the guard held it. Request 1, held on 25 Nov, shows in `list` as expired. Piped input was refused, and the confirmation went in through a terminal.
 
+**The payee on the approval screen** (27 Nov): one more payment held, then approved with the registry entry shown:
+
+| | Outcome | Energy | Fee |
+| --- | --- | --- | --- |
+| `pay` 2 CCD to agent 1491 | held as request 7 ([`ce4b42f4…`](https://ccdexplorer.io/testnet/transaction/ce4b42f42fbf5fdd5a84e64c822538ac6e69170a9910b666a1fdf39af6d759b5)) | 2,106 NRG | the sponsor's |
+| `csg-approve 7` | paid 2 CCD to the seller ([`e135177c…`](https://ccdexplorer.io/testnet/transaction/e135177caa03d1a428bd160fade8f78c6056a54d3622f35c84ee0b56653ab7df)) | 2,084 NRG | 16.47 CCD, the owner's |
+
+What the approver saw for request 7:
+
+```text
+Payee      agent 1491 in the registry <12802,0>
+  name     "concordium-spend-guard demo seller" (set by its owner: anyone can register any name)
+  owner    38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+  identity issued by identity provider 0, "Concordium testnet IP"
+  wallet   38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+  status   Active, registered 2026-11-25T02:33:05.593Z
+  URI      none
+```
+
+The hash it showed (`aae5dc2b…6469`) is the one the `pay` tool printed. Read the same way, testnet agent 11's `<script>` URI shows quoted and cut after 80 characters, with its revocation reason and two warnings. On testnet every identity provider is a test one (the node lists Concordium testnet IP, Notabene (Staging), Digital Trust Solutions TestNet, Global FinReg Testnet and Dataspike), and the Concordium testnet IP issues identities without an ID check, so here the line shows only where the owner's identity came from. On mainnet it names the provider that checked the person.
+
 **What testnet showed that the tests couldn't:**
 - **web-sdk 12.0.2's `Transaction.getAccountTransactionHash` isn't the node's hash.** It hashes the block item without its leading tag byte. The node's hash is the SHA-256 of the whole block item, for version 0 and for version 1 transactions. The node takes the transaction either way. But the facilitator would then have reported every submission as failed (502, "the node took it under another hash"), and the tool would have followed it under a hash the node never knows. So every payment, paid or not, would have read as `unknown`, with the money already moved. The unit tests used the SDK's function on both sides, so they agreed with each other. `transactionHash` in [`ccd-sign.ts`](../client/src/ccd-sign.ts) is now the only hash, and two real testnet transactions pin it ([`vectors/testnet-tx-hash.json`](vectors/testnet-tx-hash.json)). The test also fails if a later SDK fixes its function.
 - **Fees are about 8,240 microCCD per NRG** (a 501 NRG transfer cost 4.13 CCD). A paying `pay` costs the sponsor about 17.7 CCD, and deploying the module cost 585 CCD (70,955 NRG). The node also wants the fee for the most energy a transaction may use up front, so the deploy dry-runs the registry's `register` and sends it with what it used plus a quarter.
@@ -272,7 +296,7 @@ tools/clean scripts/ccd-test.sh --offline --locked
 
 ## Not done yet
 
-- `csg-approve` shows the payee as an agent id and the account paid, which the guard checks against the registry. It doesn't show the registry entry's name or owner, which is what tells a person who agent 1491 is. Reading `agentOf` there (with every string escaped: testnet agent 11's `agent_uri` is a `<script>` tag) is next.
+- The guard binds a payment to the registry's wallet and status, not to the entry's name or owner. `csg-approve` re-reads the entry after the person answers, which narrows the gap to the seconds before the transaction runs. Closing it would mean the guard comparing a hash of the entry the approver saw, at the cost of a module redeploy.
 - The demo's resource server: a 402, then `/verify` and `/settle` through our facilitator.
 - The record export, which must group addresses by account, since summaries keep aliases.
 - The facilitator has no limit per caller: a flood of forged `/sponsor` requests costs our node up to three calls each (chain time, the dry run, the agent's keys), with 8 in flight at most. Caching the agent's keys would make a forged request cost one.

@@ -35,13 +35,16 @@ import type {
   BlockItemSummary,
   ConsensusStatus,
   ContractContext,
+  InstanceInfo,
   InvokeContractResult,
+  IpInfo,
   NextAccountNonce,
 } from "@concordium/web-sdk";
 
 import { CONTRACT } from "./ccd-guard.ts";
 import type { ApproverNode } from "./ccd-approve.ts";
 import type { FacilitatorNode } from "./ccd-facilitator.ts";
+import { agentOfParameter } from "./ccd-registry.ts";
 import { MAINNET, TESTNET } from "./ccd-x402.ts";
 import type { ItemStatus, SenderNode } from "./ccd-send.ts";
 import { transactionHash } from "./ccd-sign.ts";
@@ -82,8 +85,8 @@ export type GrpcLike = {
   getAccountInfo(account: AccountAddress.Type): Promise<AccountInfo>;
 };
 
-function receiveName(entrypoint: string): ReceiveName.Type {
-  return ReceiveName.create(ContractName.fromString(CONTRACT), EntrypointName.fromString(entrypoint));
+function receiveName(entrypoint: string, contract: string = CONTRACT): ReceiveName.Type {
+  return ReceiveName.create(ContractName.fromString(contract), EntrypointName.fromString(entrypoint));
 }
 
 function contractOf(guard: GuardAddress): ContractAddress.Type {
@@ -98,6 +101,7 @@ export function invokedOf(
   result: InvokeContractResult,
   guard: GuardAddress,
   entrypoint: string,
+  contract: string = CONTRACT,
 ): Invoked {
   if (result.tag === "success") {
     if (result.returnValue === undefined) {
@@ -112,7 +116,7 @@ export function invokedOf(
   if (
     reason.tag === RejectReasonTag.RejectedReceive &&
     ContractAddress.equals(reason.contractAddress, contractOf(guard)) &&
-    ReceiveName.equals(reason.receiveName, receiveName(entrypoint))
+    ReceiveName.equals(reason.receiveName, receiveName(entrypoint, contract))
   ) {
     const bytes = result.returnValue === undefined ? null : ReturnValue.toBuffer(result.returnValue);
     return { kind: "reject", code: reason.rejectReason, returnValue: bytes };
@@ -308,15 +312,52 @@ export function grpcFacilitatorNode(
   };
 }
 
+export type ApproverGrpcLike = FacilitatorGrpcLike & {
+  getInstanceInfo(address: ContractAddress.Type): Promise<InstanceInfo>;
+  getIdentityProviders(): AsyncIterable<IpInfo>;
+};
+
+/** A registry's `agentOf` for one agent, run read-only as no one. The
+ * contract's name comes from the instance, so any registry the guard trusts
+ * can be asked; a rejection counts as the registry's only when it is that
+ * contract's `agentOf`. */
+export async function registryAgentOf(
+  client: Pick<ApproverGrpcLike, "getInstanceInfo" | "invokeContract">,
+  registry: GuardAddress,
+  id: bigint,
+): Promise<Invoked> {
+  const address = contractOf(registry);
+  const init = (await client.getInstanceInfo(address)).name.value;
+  if (!init.startsWith("init_")) {
+    return { kind: "failed", why: `the registry's instance is named ${init}` };
+  }
+  const contract = init.slice("init_".length);
+  const result = await client.invokeContract({
+    contract: address,
+    method: receiveName("agentOf", contract),
+    parameter: Parameter.fromBuffer(agentOfParameter(id)),
+  });
+  return invokedOf(result, registry, "agentOf", contract);
+}
+
 /** The approver's node (csg-approve): the guard's views and dry runs, the
- * approver's keys and nonce, the submission, and its status. `submit` gives
- * the node's own hash, for the caller to compare with ours. */
-export function grpcApproverNode(client: FacilitatorGrpcLike, guard: GuardAddress): ApproverNode {
+ * registry's entry for a payee, the identity providers, the approver's keys
+ * and nonce, the submission, and its status. `submit` gives the node's own
+ * hash, for the caller to compare with ours. */
+export function grpcApproverNode(client: ApproverGrpcLike, guard: GuardAddress): ApproverNode {
   const sender = grpcSenderNode(client);
   return {
     guard: grpcGuardNode(client, guard),
     genesisHex: () => genesisHash(client),
     accountInfo: (address) => client.getAccountInfo(AccountAddress.fromBase58(address)),
+    agentOf: (registry, id) => registryAgentOf(client, registry, id),
+    async identityProviders() {
+      const names = new Map<number, string>();
+      for await (const ip of client.getIdentityProviders()) {
+        names.set(ip.ipIdentity, ip.ipDescription.name);
+      }
+      return names;
+    },
     nextNonce: sender.nextNonce,
     submit: async (transaction) => TransactionHash.toHexString(await client.sendTransaction(transaction)),
     status: sender.status,
