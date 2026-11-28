@@ -73,6 +73,11 @@ export interface World {
   guard: string | null;
   /** The seller's agent token id, in decimal. */
   sellerAgent: string | null;
+  /** Our buyer's agent token id, in decimal (ccd-buyer.ts). */
+  buyerAgent?: string | null;
+  /** Where the buyer's card is served, and its SHA-256 (the entry's
+   * `metadata_hash`). */
+  buyerCard?: { uri: string; sha256: string } | null;
   txs: { step: string; hash: string }[];
 }
 

@@ -34,6 +34,11 @@
     {
       "step": "register the seller as agent 1491",
       "hash": "1a9d49aeedc3c2d29d995978470a09a020b774d5a12809d1a6489e5ca121e99f"
+    },
+    {
+      "step": "register the buyer as agent 1552",
+      "hash": "be5e326123aeddfb6ed398ea6e1cd5acd0e73a5ea74cf634e79997841ce8be87"
     }
-  ]
+  ],
+  "buyerAgent": "1552"
 }

@@ -3,6 +3,9 @@
 // the steps and the checks). Usage:
 //
 //   node client/deploy/ccd-testnet.ts <module.wasm.v1> <dir>
+//   node client/deploy/ccd-testnet.ts buyer <dir>
+//   node client/deploy/ccd-testnet.ts card <dir> > <card.json>
+//   node client/deploy/ccd-testnet.ts anchor <dir> <card.json> <uri>
 //
 // <module.wasm.v1> is the file a passing scripts/ccd-deployable.sh run wrote
 // on this machine (concordium/target/deployable/ccd_spend_guard.wasm.v1), so
@@ -15,6 +18,12 @@
 // written to <dir>/world.json after every step that sends something, so a
 // run that stopped half-way finishes on the next one without repeating
 // itself.
+//
+// `buyer` registers our demo buyer from the owner, `card` writes its Agent
+// Card (the exact bytes to serve, no newline), and `anchor` sets the entry's
+// agent_uri and metadata_hash to that card at <uri> (client/src/ccd-buyer.ts).
+// These read only the owner's key, and need the world.json the first form
+// wrote.
 //
 // Testnet only: it talks to grpc.testnet.concordium.com and stops unless the
 // genesis block is testnet's. No key is printed.
@@ -57,8 +66,11 @@ import {
   addressText,
   deployWorld,
 } from "../src/ccd-deploy.ts";
+import { type BuyerChain, anchorBuyerCard, buyerInput, registerBuyer } from "../src/ccd-buyer.ts";
+import { cardBytes } from "../src/ccd-card.ts";
 import { CONTRACT, accountJson, loadSchema } from "../src/ccd-guard.ts";
-import { type GuardAddress, grpcGuardNode } from "../src/ccd-node.ts";
+import { type GuardAddress, grpcGuardNode, registryAgentOf } from "../src/ccd-node.ts";
+import { AGENT_NOT_FOUND, parseAgentOf } from "../src/ccd-registry.ts";
 import { guardConfig } from "../src/ccd-pay.ts";
 import { transactionHash } from "../src/ccd-sign.ts";
 
@@ -96,7 +108,12 @@ function roleKey(dir: string, role: string): Key {
 
 const isNotFound = (e: unknown) => String((e as { code?: unknown }).code) === "5" || /not ?found/i.test(String((e as Error).message));
 
-function grpcDeployChain(client: ConcordiumGRPCNodeClient, owner: Key, seller: Key, schema: Buffer): DeployChain {
+function grpcChains(
+  client: ConcordiumGRPCNodeClient,
+  owner: Key,
+  seller: Key | null,
+  schema: Buffer,
+): { deploy: DeployChain; buyer: BuyerChain } {
   let registrySchema: Buffer | null = null;
   const schemaOf = async (registry: GuardAddress): Promise<Buffer> => {
     if (registrySchema === null) {
@@ -142,8 +159,83 @@ function grpcDeployChain(client: ConcordiumGRPCNodeClient, owner: Key, seller: K
     return { hash: ours, summary: s };
   }
 
-  return {
-    genesisHex: async () => BlockHash.toHexString((await client.getConsensusStatus()).genesisBlock),
+  /** Runs `entrypoint` of the registry from `key`: a dry run first, then
+   * the transaction with what the dry run used plus a quarter. The node
+   * wants the fee for the most energy a transaction may use up front (at
+   * testnet's 8,240 microCCD per NRG, 30,000 NRG is 247 CCD). */
+  async function registryUpdate(key: Key, registry: GuardAddress, entrypoint: string, value: unknown, what: string) {
+    const param = serializeUpdateContractParameters(
+      ContractName.fromString(REGISTRY_CONTRACT),
+      EntrypointName.fromString(entrypoint),
+      value,
+      await schemaOf(registry),
+    );
+    const contract = ContractAddress.create(registry.index, registry.subindex);
+    const method = ReceiveName.fromString(`${REGISTRY_CONTRACT}.${entrypoint}`);
+    const dry = await client.invokeContract({
+      contract,
+      invoker: AccountAddress.fromBase58(key.address),
+      method,
+      parameter: param,
+      energy: Energy.create(30_000),
+    });
+    if (dry.tag !== "success") {
+      throw new Error(`${what}: the dry run failed: ${JSON.stringify(dry.reason, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}`);
+    }
+    const energy = (dry.usedEnergy.value * 5n) / 4n + 200n;
+    const tx = Transaction.updateContract(
+      { amount: CcdAmount.zero(), address: contract, receiveName: method, message: param },
+      Energy.create(energy),
+    );
+    const { hash, summary } = await send(key, tx, what);
+    if (summary.transactionType !== TransactionKindString.Update) {
+      throw new Error(`${what}: ${hash} is a ${summary.transactionType}`);
+    }
+    return { hash, summary };
+  }
+
+  /** Registers an agent from `key`, which becomes its owner and wallet. */
+  async function registerFrom(key: Key, registry: GuardAddress, name: string, what: string) {
+    const contract = ContractAddress.create(registry.index, registry.subindex);
+    const { hash, summary } = await registryUpdate(
+      key,
+      registry,
+      "register",
+      {
+        agent_uri: { None: [] },
+        external_reference: { None: [] },
+        initial_metadata: [{ key: "name", value: [...Buffer.from(name, "utf8")] }],
+        metadata_hash: { None: [] },
+      },
+      what,
+    );
+    // A finalized transaction has no return value: the new token id comes
+    // from the registry's CIS-2 mint event (tag 254: the token id, amount
+    // 1, and the owner, which must be the signer).
+    const minter = Buffer.from(AccountAddress.fromBase58(key.address).decodedAddress).toString("hex");
+    const mints: bigint[] = [];
+    for (const e of summary.events) {
+      if (e?.tag === TransactionEventTag.Updated && ContractAddress.equals(e.address, contract)) {
+        for (const ev of e.events) {
+          const h = ContractEvent.toHexString(ev);
+          if (h.startsWith("fe")) {
+            if (h.length !== 88 || h.slice(2, 4) !== "08" || h.slice(20, 24) !== "0100" || h.slice(24) !== minter) {
+              throw new Error(`${what}: a mint this script can't read: ${h}`);
+            }
+            mints.push(Buffer.from(h.slice(4, 20), "hex").readBigUInt64LE(0));
+          }
+        }
+      }
+    }
+    if (mints.length !== 1) {
+      throw new Error(`${what}: ${hash} minted ${mints.length} tokens`);
+    }
+    return { hash, id: mints[0] };
+  }
+
+  const genesisHex = async () => BlockHash.toHexString((await client.getConsensusStatus()).genesisBlock);
+  const deploy: DeployChain = {
+    genesisHex,
     async balance(account) {
       try {
         const info = await client.getAccountInfo(AccountAddress.fromBase58(account));
@@ -261,72 +353,70 @@ function grpcDeployChain(client: ConcordiumGRPCNodeClient, owner: Key, seller: K
       );
       return (await send(owner, tx, `fund the guard with ${amount} microCCD`)).hash;
     },
-    async register(registry, name) {
-      const param = serializeUpdateContractParameters(
-        ContractName.fromString(REGISTRY_CONTRACT),
-        EntrypointName.fromString("register"),
-        {
-          agent_uri: { None: [] },
-          external_reference: { None: [] },
-          initial_metadata: [{ key: "name", value: [...Buffer.from(name, "utf8")] }],
-          metadata_hash: { None: [] },
-        },
-        await schemaOf(registry),
-      );
-      const contract = ContractAddress.create(registry.index, registry.subindex);
-      const method = ReceiveName.fromString(`${REGISTRY_CONTRACT}.register`);
-      // The node wants the fee for the most energy a transaction may use up
-      // front (at testnet's 8,240 microCCD per NRG, 30,000 NRG is 247 CCD),
-      // so a dry run sets it: what it used, plus a quarter.
-      const dry = await client.invokeContract({
-        contract,
-        invoker: AccountAddress.fromBase58(seller.address),
-        method,
-        parameter: param,
-        energy: Energy.create(30_000),
-      });
-      if (dry.tag !== "success") {
-        throw new Error(`register the seller: the dry run failed: ${JSON.stringify(dry.reason, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}`);
-      }
-      const energy = (dry.usedEnergy.value * 5n) / 4n + 200n;
-      const tx = Transaction.updateContract(
-        { amount: CcdAmount.zero(), address: contract, receiveName: method, message: param },
-        Energy.create(energy),
-      );
-      const { hash, summary } = await send(seller, tx, "register the seller");
-      if (summary.transactionType !== TransactionKindString.Update) {
-        throw new Error(`register the seller: ${hash} is a ${summary.transactionType}`);
-      }
-      // A finalized transaction has no return value: the new token id comes
-      // from the registry's CIS-2 mint event (tag 254: the token id, amount
-      // 1, and the owner, which must be the seller).
-      const owner = Buffer.from(AccountAddress.fromBase58(seller.address).decodedAddress).toString("hex");
-      const mints: bigint[] = [];
-      for (const e of summary.events) {
-        if (e?.tag === TransactionEventTag.Updated && ContractAddress.equals(e.address, contract)) {
-          for (const ev of e.events) {
-            const h = ContractEvent.toHexString(ev);
-            if (h.startsWith("fe")) {
-              if (h.length !== 88 || h.slice(2, 4) !== "08" || h.slice(20, 24) !== "0100" || h.slice(24) !== owner) {
-                throw new Error(`register the seller: a mint this script can't read: ${h}`);
-              }
-              mints.push(Buffer.from(h.slice(4, 20), "hex").readBigUInt64LE(0));
-            }
-          }
-        }
-      }
-      if (mints.length !== 1) {
-        throw new Error(`register the seller: ${hash} minted ${mints.length} tokens`);
-      }
-      return { hash, id: mints[0] };
+    register: async (registry, name) => {
+      if (seller === null) throw new Error("the seller's key wasn't read");
+      return registerFrom(seller, registry, name, "register the seller");
     },
   };
+
+  const buyer: BuyerChain = {
+    genesisHex,
+    async entry(registry, id) {
+      const answer = await registryAgentOf(client, registry, id);
+      if (answer.kind === "ok") return parseAgentOf(answer.returnValue);
+      if (answer.kind === "reject" && answer.code === AGENT_NOT_FOUND) return null;
+      throw new Error(`agentOf ${id}: ${answer.kind === "reject" ? `the registry refused it (code ${answer.code})` : answer.why}`);
+    },
+    async guardConfig(address) {
+      const g = await deploy.guard(address);
+      return g?.config ?? null;
+    },
+    register: (registry, name) => registerFrom(owner, registry, name, "register the buyer"),
+    async setAgentUri(registry, id, uri, hash) {
+      const le = Buffer.alloc(8);
+      le.writeBigUInt64LE(id);
+      const { hash: tx } = await registryUpdate(
+        owner,
+        registry,
+        "setAgentURI",
+        { token_id: le.toString("hex"), agent_uri: { Some: [uri] }, metadata_hash: { Some: [[...hash]] } },
+        "anchor the buyer's card",
+      );
+      return tx;
+    },
+  };
+  return { deploy, buyer };
 }
 
-const [modulePath, dir] = process.argv.slice(2);
+function readWorld(file: string): World | null {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as World;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    return null;
+  }
+}
+
+function testnetClient(): ConcordiumGRPCNodeClient {
+  return new ConcordiumGRPCNodeClient("grpc.testnet.concordium.com", 20000, credentials.createSsl(), {
+    timeout: 30_000,
+  });
+}
+
+const USAGE = [
+  "usage: node client/deploy/ccd-testnet.ts <module.wasm.v1> <dir>",
+  "       node client/deploy/ccd-testnet.ts buyer <dir>",
+  "       node client/deploy/ccd-testnet.ts card <dir> > <card.json>",
+  "       node client/deploy/ccd-testnet.ts anchor <dir> <card.json> <uri>",
+].join("\n");
+
+const args = process.argv.slice(2);
+const command = ["buyer", "card", "anchor"].includes(args[0] ?? "") ? args[0] : "world";
+const [modulePath, dir] = command === "world" ? args : [null, args[1]];
 try {
-  if (modulePath === undefined || dir === undefined) {
-    throw new Error("usage: node client/deploy/ccd-testnet.ts <module.wasm.v1> <dir>");
+  const want = { world: 2, buyer: 2, card: 2, anchor: 4 }[command];
+  if (args.length !== want || dir === undefined) {
+    throw new Error(USAGE);
   }
   if ((statSync(dir).mode & 0o077) !== 0) {
     throw new Error(`${dir} is readable by others`);
@@ -337,31 +427,35 @@ try {
     sponsor: roleAddress(dir, "sponsor"),
     seller: roleAddress(dir, "seller"),
   };
-  const owner = roleKey(dir, "owner");
-  const seller = roleKey(dir, "seller");
   const worldFile = join(dir, "world.json");
-  let world: World | null = null;
-  try {
-    world = JSON.parse(readFileSync(worldFile, "utf8")) as World;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  const world = readWorld(worldFile);
+  const save = async (w: World) => {
+    writeFileSync(`${worldFile}.tmp`, `${JSON.stringify(w, null, 2)}\n`, { mode: 0o600 });
+    renameSync(`${worldFile}.tmp`, worldFile);
+  };
+  if (command === "card") {
+    if (world === null) throw new Error(`${worldFile} is missing: deploy the world first`);
+    process.stdout.write(cardBytes(buyerInput(world)));
+  } else if (command === "world") {
+    const owner = roleKey(dir, "owner");
+    const seller = roleKey(dir, "seller");
+    const out = await deployWorld({
+      chain: grpcChains(testnetClient(), owner, seller, loadSchema()).deploy,
+      roles,
+      plan: DEMO_PLAN,
+      source: readFileSync(modulePath as string),
+      world,
+      save,
+      log,
+    });
+    console.log(JSON.stringify(out, null, 2));
+  } else {
+    if (world === null) throw new Error(`${worldFile} is missing: deploy the world first`);
+    const chain = grpcChains(testnetClient(), roleKey(dir, "owner"), null, loadSchema()).buyer;
+    const deps = { chain, roles, world, save, log };
+    const out = command === "buyer" ? await registerBuyer(deps) : await anchorBuyerCard(deps, args[3], readFileSync(args[2]));
+    console.log(JSON.stringify(out, null, 2));
   }
-  const client = new ConcordiumGRPCNodeClient("grpc.testnet.concordium.com", 20000, credentials.createSsl(), {
-    timeout: 30_000,
-  });
-  const out = await deployWorld({
-    chain: grpcDeployChain(client, owner, seller, loadSchema()),
-    roles,
-    plan: DEMO_PLAN,
-    source: readFileSync(modulePath),
-    world,
-    async save(w) {
-      writeFileSync(`${worldFile}.tmp`, `${JSON.stringify(w, null, 2)}\n`, { mode: 0o600 });
-      renameSync(`${worldFile}.tmp`, worldFile);
-    },
-    log,
-  });
-  console.log(JSON.stringify(out, null, 2));
   process.exit(0);
 } catch (e) {
   log((e as Error).message);

@@ -210,6 +210,34 @@ The key comes from `CSG_APPROVER_KEY` (64 hex characters, removed from the envir
 
 `list` and `reject` don't depend on expiry: an expired request is marked in the list and can still be rejected (or anyone can prune it). Rejecting works while the guard is paused.
 
+## The buyer's Agent Card
+
+Our demo buyer is in the registry too, so both sides of a payment are agents a verifier can look up: the seller (agent 1491) is paid only at the wallet the registry holds, and the buyer (agent 1552) carries an Agent Card that says which guard it pays through. The steps are in [`client/src/ccd-buyer.ts`](../client/src/ccd-buyer.ts), the card and the check in [`client/src/ccd-card.ts`](../client/src/ccd-card.ts).
+
+**The badge is a convention, not a token** ([Concordium's badge page](https://docs.concordium.com/en/mainnet/technical-reference/agent-registry/concordium-badge.html)): an agent counts as verified when `agentOf` answers `Active` for its CIS-2 token, and the SHA-256 of the card served at the entry's `agent_uri` equals its `metadata_hash`. The card is one JSON document that is both an ERC-8004 registration file and an A2A Agent Card. Ours is [`agents/buyer.json`](agents/buyer.json):
+
+- `registrations`: agent 1552 in `ccd:4221332d34e1694168c2a0c0b3fd0f27:12802.0` (CAIP-10, with the dot the card page uses).
+- The Concordium badge extension: the token address as CAIP-19 (the SDK's encoding, checked against the badge page's own example: mainnet agent 484 is `Mf22soLh1NuZYFgBK8iSs`), the owner, and testnet's CIS-8004 and CIS-8 registries. No `verifyUrl`: the badge-check service the docs name is mainnet's.
+- Our own extension, `…/concordium#the-buyers-agent-card` (this section): the guard it pays through, `<13159,0>`, and the account it signs from. Not the policy, which the owner can change: a verifier reads it from the guard.
+- `x402Support: true`, no services or skills (the buyer serves nothing), `active: true`.
+
+**Which bytes.** The card page says the hash covers "the raw response body", the badge page "its canonical bytes", and neither defines a canonical form. So the bytes we serve are already canonical in RFC 8785's sense (keys sorted by UTF-16 code units, no whitespace, integers only, no trailing newline), and both readings give the same hash. `.gitattributes` marks the file `-text` so no checkout rewrites it, and a test fails if the committed file isn't exactly the card the code writes for [`testnet.json`](testnet.json)'s world.
+
+**Who owns it.** The owner registered the buyer, so the accountable human owns the entry. The entry's wallet stays the owner's account, as `register` sets it: it can't be the agent's account, since anything paid to the buyer would land where the agent's key can spend it outside the guard (and `csg-pay-mcp` refuses to start when that account holds CCD).
+
+**What a verifier checks** (`checkBadge`), in the badge page's order: the entry is registered, for this token, `Active`, with a URI and a hash; the served bytes (at most 64 KiB) hash to `metadata_hash`; the card is a UTF-8 JSON object, a registration file, `active`; it registers exactly this agent in exactly this registry, with `agentId` a safe integer (`JSON.parse` rounds anything past 2^53, so a larger id never matches); exactly one badge extension, naming this entry's token, this registry and the entry's owner (any alias of it). Our guard extension is optional, but there may be only one. Everything in a card is the entry owner's word, so a card's claim to pay through a guard holds only when the guard says the same (`guardClaimMismatch`): the entry's owner owns the guard, and the guard's agent is the account the card names.
+
+**Where it's served.** The card's URL is the raw file at the commit that added it, so its content can't change under the hash. It works once the repo is public, at submission; until then the hash pins what it will serve.
+
+```bash
+node client/deploy/ccd-testnet.ts buyer <dir>                 # the owner registers the buyer, once
+node client/deploy/ccd-testnet.ts card <dir> > concordium/agents/buyer.json
+# commit and push the card, then pin its URL to that commit:
+node client/deploy/ccd-testnet.ts anchor <dir> concordium/agents/buyer.json <uri>
+```
+
+`anchor` refuses a file that isn't exactly this world's card, a URI that isn't https, printable, free of credentials and at most 512 characters, and an entry that isn't the owner's, active, with the owner's wallet. It sends `setAgentURI` only when the entry doesn't already hold this URI and hash, reads the entry back, and stops unless the badge and the guard claim both hold.
+
 ## On testnet
 
 The demo world has been on testnet since 25 Nov ([`testnet.json`](testnet.json): the accounts, the module, the guard, the seller's registry entry and every transaction that made them).
