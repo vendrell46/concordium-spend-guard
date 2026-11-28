@@ -109,6 +109,23 @@ export function buyerInput(world: World): BuyerCardInput {
   };
 }
 
+/** A URI we put on chain: https, no user or password, at most `URI_MAX`
+ * characters, and exactly what the WHATWG parser makes of it, so no reader
+ * can resolve it to another place (a parser strips newlines and tabs,
+ * encodes spaces, controls and non-ASCII, lowercases the scheme and drops a
+ * default port). That also makes it printable ASCII: a parsed URL's `href`
+ * is nothing else. */
+export function anchorableUri(uri: string): boolean {
+  if (uri.length > URI_MAX) return false;
+  let u: URL;
+  try {
+    u = new URL(uri);
+  } catch {
+    return false;
+  }
+  return u.protocol === "https:" && u.username === "" && u.password === "" && u.href === uri;
+}
+
 /** Registers the buyer from the owner, once. A second run sends nothing. */
 export async function registerBuyer(d: BuyerDeps): Promise<World> {
   const { registry } = await checkWorld(d);
@@ -143,8 +160,8 @@ export async function anchorBuyerCard(d: BuyerDeps, uri: string, bytes: Uint8Arr
   if (!Buffer.from(bytes).equals(Buffer.from(cardBytes(input)))) {
     throw new Error("the card file isn't this world's card: write it again");
   }
-  if (uri.length > URI_MAX || !/^https:\/\/[!-~]+$/.test(uri) || /^https:\/\/[^/]*@/.test(uri)) {
-    throw new Error(`the card's URI must be https, printable, without credentials and at most ${URI_MAX} characters`);
+  if (!anchorableUri(uri)) {
+    throw new Error(`the card's URI must be https, printable, without credentials, in its normal form and at most ${URI_MAX} characters`);
   }
   const id = input.agentId;
   const before = await d.chain.entry(registry, id);

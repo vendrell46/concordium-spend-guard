@@ -14,15 +14,16 @@ import {
   type BuyerChain,
   URI_MAX,
   anchorBuyerCard,
+  anchorableUri,
   buyerInput,
   buyerMismatch,
   registerBuyer,
 } from "../src/ccd-buyer.ts";
-import { cardBytes, cardHash } from "../src/ccd-card.ts";
+import { cardBytes, cardHash, checkBadge, guardClaimMismatch } from "../src/ccd-card.ts";
 import type { Roles, World } from "../src/ccd-deploy.ts";
 import { type GuardAddress } from "../src/ccd-node.ts";
 import type { GuardConfig } from "../src/ccd-pay.ts";
-import type { AgentEntry } from "../src/ccd-registry.ts";
+import { type AgentEntry, parseAgentOf } from "../src/ccd-registry.ts";
 
 const ROLES: Roles = {
   owner: "3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM",
@@ -208,6 +209,7 @@ test("the card is anchored once, the badge read back, and a second run sends not
   assert.deepEqual(first.world.buyerCard, { uri: URI, sha256: Buffer.from(cardHash(bytes)).toString("hex") });
   assert.deepEqual(first.world.txs.map((t) => t.step), ["register the buyer as agent 1500", "anchor the buyer's card"]);
   assert.equal(first.saves[0].txs.length, 2, "saved as soon as it's sent");
+  assert.deepEqual(first.saves.at(-1)?.buyerCard, first.world.buyerCard, "and saved with the card");
   const second = await anchor(f, first.world);
   assert.equal(f.sent.length, 2);
   assert.match(second.logs[0], /already anchored/);
@@ -255,15 +257,27 @@ test("the URI must be https, printable, without credentials, and bounded", async
     "HTTPS://example.org/card.json",
     "ipfs://bafy",
     `https://example.org/${"a".repeat(URI_MAX)}`,
+    `https://example.org/${"a".repeat(URI_MAX - 19)}`,
+    "https://:pass@example.org/card.json",
+    "https://example.org",
+    "https://EXAMPLE.org/card.json",
+    "https://example.org/a/../card.json",
+    "https://example.org:443/card.json",
+    "https://example.org\\card.json",
+    "https://example.org/c\u0000rd.json",
+    "https://exa mple.org/card.json",
   ];
   for (const uri of bad) {
     await assert.rejects(anchor(f, w, uri), /must be https/, JSON.stringify(uri));
+    assert.equal(anchorableUri(uri), false, JSON.stringify(uri));
   }
   const longest = `https://example.org/${"a".repeat(URI_MAX - 20)}`;
   assert.equal(longest.length, URI_MAX);
   await anchor(f, w, longest);
   await anchor(f, w, "https://example.org/a@b/card.json");
-  assert.equal(f.sent.length, 3, "an @ in the path is not a credential");
+  await anchor(f, w, "https://example.org/card.json?x@y");
+  assert.equal(f.sent.length, 4, "an @ in the path or the query is not a credential");
+  assert.equal(anchorableUri(URI), true);
 });
 
 test("anchoring stops when the entry isn't the buyer's before, or doesn't hold the card after", async () => {
@@ -281,7 +295,7 @@ test("anchoring stops when the entry isn't the buyer's before, or doesn't hold t
     const saves: World[] = [];
     await assert.rejects(
       anchorBuyerCard({ chain: f.chain, roles: ROLES, world: w, save: async (x) => void saves.push(structuredClone(x)), log: () => {} }, URI, cardBytes(buyerInput(w))),
-      /doesn't hold/,
+      /entry doesn't hold/,
     );
     assert.equal(saves.length, 1, "the transaction is saved even when the entry didn't change");
     assert.equal(saves[0].buyerCard, undefined);
@@ -331,5 +345,27 @@ test("the committed card is the testnet world's buyer card, byte for byte", () =
   assert.equal(w.buyerAgent, "1552");
   assert.deepEqual(bytes, Buffer.from(cardBytes(buyerInput(w))), "write it again with `ccd-testnet.ts card`, then anchor it");
   const sha = createHash("sha256").update(bytes).digest("hex");
-  assert.ok(w.buyerCard === undefined || w.buyerCard?.sha256 === sha, "the anchored hash is this file's");
+  assert.equal(w.buyerCard?.sha256, sha, "the anchored hash is this file's");
+  assert.match(w.buyerCard?.uri ?? "", /^https:\/\/raw\.githubusercontent\.com\/vendrell46\/concordium-spend-guard\/[0-9a-f]{40}\/concordium\/agents\/buyer\.json$/);
+});
+
+test("agent 1552's real testnet entry backs the committed card", () => {
+  const dir = new URL("../../concordium/", import.meta.url);
+  const w = JSON.parse(readFileSync(new URL("testnet.json", dir), "utf8")) as World;
+  const bytes = readFileSync(new URL("agents/buyer.json", dir));
+  const line = readFileSync(new URL("vectors/agentof-testnet.txt", dir), "utf8")
+    .split("\n")
+    .find((l) => l.startsWith("1552 "));
+  assert.ok(line);
+  const entry = parseAgentOf(Buffer.from(line.slice(5), "hex"));
+  assert.equal(buyerMismatch(entry, ROLES.owner), null);
+  assert.equal(entry?.agentUri, w.buyerCard?.uri);
+  const want = { network: w.network, registry: { index: 12802n, subindex: 0n }, agentId: 1552n };
+  const { problems, badge } = checkBadge(entry, bytes, want);
+  assert.deepEqual(problems, []);
+  assert.ok(badge && entry);
+  assert.equal(guardClaimMismatch(badge, entry, w.network, { index: 13159n, subindex: 0n }, CONFIG), null);
+  // The same entry doesn't back another agent's card, or a card one byte off.
+  assert.notDeepEqual(checkBadge(entry, Buffer.concat([bytes, Buffer.from(" ")]), want).problems, []);
+  assert.notDeepEqual(checkBadge(entry, bytes, { ...want, agentId: 1491n }).problems, []);
 });

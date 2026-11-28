@@ -201,14 +201,16 @@ test("the card must register exactly this agent in exactly this registry", () =>
   assert.deepEqual(problemsOf(edited((c) => c.registrations.push({ agentId: 7, agentRegistry: "eip155:1:0xabc" }))), []);
 });
 
-test("an id past 2^53 never matches, since JSON.parse rounds it", () => {
-  const want = { ...WANT, agentId: 9007199254740993n };
+test("an id from 2^53 never matches, since JSON.parse rounds 2^53 + 1 to it", () => {
+  // Agent 2^53 is wanted; the card says 2^53 + 1, which JSON.parse reads as 2^53.
+  const want = { ...WANT, agentId: 9007199254740992n };
   const card = structuredClone(buyerCard(INPUT)) as Record<string, any>;
   card.capabilities.extensions[0].params.tokenAddress = badgeToken(TESTNET, REGISTRY, want.agentId);
   const text = JSON.stringify(card).replace('"agentId":1500', '"agentId":9007199254740993');
+  assert.equal(JSON.parse(text).registrations[0].agentId, 9007199254740992);
   const bytes = Buffer.from(text);
   const r = checkBadge(entryFor(bytes, { tokenId: want.agentId }), bytes, want);
-  assert.match(r.problems.join(), /0 registrations as agent 9007199254740993/);
+  assert.deepEqual(r.problems, ["the card has 0 registrations as agent 9007199254740992 in ccd:4221332d34e1694168c2a0c0b3fd0f27:12802.0"]);
 });
 
 test("the badge extension must name this entry's token, registry and owner", () => {

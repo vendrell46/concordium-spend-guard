@@ -247,6 +247,7 @@ The demo world has been on testnet since 25 Nov ([`testnet.json`](testnet.json):
 | Guard | `<13159,0>`, module `74272289…8b9f` (the file `ccd-deployable.sh` tested, 64,351 bytes), policy: up to 1 CCD pays at once, up to 5 CCD waits for the owner, more is refused, 20 CCD a day |
 | Registry | testnet's CIS-8004, `<12802,0>` |
 | Seller (the demo API) | `38ceEmFs…WENrfRj`, registered as agent 1491; the registry holds its own address as the wallet |
+| Buyer (our agent's entry) | agent 1552, registered by the owner on 28 Nov; the owner's address is the wallet, and its Agent Card is anchored ([the card](#the-buyers-agent-card)) |
 | Agent | `3WKk8aPV…AVAmMb`, holds no CCD |
 | Sponsor (our facilitator) | `3AUwX4pj…pMjYW` |
 | Owner and approver | `3Zzd2HYN…zKM` |
@@ -305,6 +306,15 @@ The hash it showed (`aae5dc2b…6469`) is the one the `pay` tool printed. Read t
 - **A summary's `sender` keeps the alias a transaction was sent from.** The owner sent from an alias of its account (`…p9wX7TZ3Ly`, [`1263b520…`](https://ccdexplorer.io/testnet/transaction/1263b520ddca3aba44e6946732fae0100fa393d3007d1c240c9c58f845a1caa4)), and the summary named that alias, not the account's canonical address. So the sender's exact check of the agent is right, and the record export must group addresses by account (`is_alias`), not by spelling.
 - **The registry's `register` is open to any account**, and makes the caller the agent's owner and its wallet. It logs a CIS-2 mint (tag 254) with the new token id, which is how the deploy reads the id: a final transaction carries no return value.
 
+**The buyer in the registry** (28 Nov), both from the owner:
+
+| | Outcome | Energy | Fee |
+| --- | --- | --- | --- |
+| `ccd-testnet.ts buyer` | registered agent 1552, `"concordium-spend-guard demo buyer"` ([`be5e3261…`](https://ccdexplorer.io/testnet/transaction/be5e326123aeddfb6ed398ea6e1cd5acd0e73a5ea74cf634e79997841ce8be87)) | 2,255 NRG | 17.91 CCD |
+| `ccd-testnet.ts anchor` | `setAgentURI`: the card at commit `3256471`, `metadata_hash` `8a14ea1d…7374` ([`31ccb2b9…`](https://ccdexplorer.io/testnet/transaction/31ccb2b931188c8b94a50a07d7d515670025cee779928c468f26b231cb1d4671)) | 2,193 NRG | 17.42 CCD |
+
+The card's 2,062 bytes on GitHub at that commit hash to the same value as the file written here. The entry read back held the URI and the hash, the badge check passed, and the guard confirmed the claim (its owner owns the entry, its agent is the account the card names). A second `anchor` sent nothing. The entry's `agentOf` answer joined [`vectors/agentof-testnet.txt`](vectors/agentof-testnet.txt), so the guard's Rust parser, the client's reader and the badge check all run against it. Until the repo is public the URL answers 404; the hash already pins what it will serve.
+
 ## Running the tests
 
 ```sh
@@ -326,7 +336,11 @@ tools/clean scripts/ccd-test.sh --offline --locked
 
 - The guard binds a payment to the registry's wallet and status, not to the entry's name or owner. `csg-approve` re-reads the entry after the person answers, which narrows the gap to the seconds before the transaction runs. Closing it would mean the guard comparing a hash of the entry the approver saw, at the cost of a module redeploy.
 - The demo's resource server: a 402, then `/verify` and `/settle` through our facilitator.
+- The seller has no Agent Card yet. It gets one with the resource server, whose endpoint it names. A verifier needn't fetch a card at all: any bytes that hash to the entry's `metadata_hash` are the card, so a buyer can hand over its own and the seller checks them against the chain.
+- `checkBadge` accepts only the badge as an extension. The badge page says verifiers also accept older cards with a top-level `concordium` object; we refuse those, since the page gives no shape for them.
+- A card with a key twice is read as `JSON.parse` reads it (the last one wins), and another parser may read the first. Every field the check relies on is compared with the chain, so a duplicate can't make it accept a claim the chain doesn't back.
+- A card names the guard's agent account, so it goes stale when the owner changes the agent: the guard claim then fails, and the owner writes and anchors a new card.
 - The record export, which must group addresses by account, since summaries keep aliases.
 - The facilitator has no limit per caller: a flood of forged `/sponsor` requests costs our node up to three calls each (chain time, the dry run, the agent's keys), with 8 in flight at most. Caching the agent's keys would make a forged request cost one.
 - The hourly sponsorship budget is in energy (250,000 NRG, about 2,060 CCD at testnet's price). A leaked agent key can spend that much of the sponsor's CCD each hour on refused requests; on mainnet the budget should be set from the price.
-- If the deploy stops between a send and its save (a crash while waiting for finality), the next run creates a second guard or a second registry entry. The first is left unused; it costs test CCD only.
+- If the deploy stops between a send and its save (a crash while waiting for finality), the next run creates a second guard or a second registry entry (the seller's or the buyer's). The first is left unused; it costs test CCD only.

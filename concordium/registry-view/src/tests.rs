@@ -42,7 +42,7 @@ fn vector(id: u64) -> Vec<u8> {
 #[test]
 fn every_testnet_answer_round_trips_byte_for_byte() {
     let all = vectors();
-    assert_eq!(all.len(), 8);
+    assert_eq!(all.len(), 9);
     for (id, bytes) in all {
         let parsed = parse_agent_of(&bytes).unwrap_or_else(|_| panic!("id {id} parses"));
         assert_eq!(
@@ -110,6 +110,29 @@ fn testnet_answers_mean_what_the_vector_file_says() {
             key: "name".into(),
             value: b"concordium-spend-guard demo seller".to_vec(),
         }]
+    );
+
+    // Our demo buyer: the owner's, the owner's wallet, its card's URI and hash.
+    let a1552 = v(1552).unwrap();
+    assert_eq!(a1552.status, AgentStatus::Active);
+    assert_eq!(a1552.agent_wallet, Some(a1552.owner_account));
+    assert_eq!(
+        a1552.agent_uri.as_deref(),
+        Some(
+            "https://raw.githubusercontent.com/vendrell46/concordium-spend-guard/3256471c79b77f5beb1b261826ec6520bb289393/concordium/agents/buyer.json"
+        )
+    );
+    assert_eq!(
+        a1552.metadata_hash,
+        Some(
+            hex("8a14ea1d8cea43d2f0bb935f062cb5632d60d618a9f94333f775807e26817374")
+                .try_into()
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        a1552.on_chain_metadata[0].value,
+        b"concordium-spend-guard demo buyer".to_vec()
     );
 }
 

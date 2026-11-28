@@ -38,7 +38,15 @@
     {
       "step": "register the buyer as agent 1552",
       "hash": "be5e326123aeddfb6ed398ea6e1cd5acd0e73a5ea74cf634e79997841ce8be87"
+    },
+    {
+      "step": "anchor the buyer's card",
+      "hash": "31ccb2b931188c8b94a50a07d7d515670025cee779928c468f26b231cb1d4671"
     }
   ],
-  "buyerAgent": "1552"
+  "buyerAgent": "1552",
+  "buyerCard": {
+    "uri": "https://raw.githubusercontent.com/vendrell46/concordium-spend-guard/3256471c79b77f5beb1b261826ec6520bb289393/concordium/agents/buyer.json",
+    "sha256": "8a14ea1d8cea43d2f0bb935f062cb5632d60d618a9f94333f775807e26817374"
+  }
 }

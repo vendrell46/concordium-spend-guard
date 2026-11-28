@@ -29,7 +29,7 @@ const OWNER_0 = account("5b22021a5a27dc3a25d9cde2887e208f818b5a55dcfc6b2c3c02716
 const SELLER = "38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj";
 
 test("every testnet answer parses, each for its own agent", () => {
-  assert.equal(vectors.size, 8);
+  assert.equal(vectors.size, 9);
   for (const [id, bytes] of vectors) {
     const e = parseAgentOf(bytes);
     if (id === 999999n) {
