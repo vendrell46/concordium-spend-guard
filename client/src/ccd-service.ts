@@ -297,6 +297,9 @@ export async function startFacilitator(settings: FacilitatorSettings, start: Fac
     sponsor: settings.sponsor,
     network,
     types: eventType(schema),
+    // Read once at start, like the agent /sponsor accepts: restart after
+    // setAgent, or the new agent's claims are refused.
+    agent: config.agent,
     node,
   };
   const deps: ServiceDeps = {

@@ -20,7 +20,7 @@ import {
 } from "./ccd-guard.ts";
 import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
 import { plain, printable } from "./display.ts";
-import { paymentHeader, requestFromChallenge } from "./ccd-x402.ts";
+import { type BuyerIdentity, type ClaimSignature, claimMessage, echoExtensions, paymentHeader, requestFromChallenge, TESTNET } from "./ccd-x402.ts";
 
 import {
   deserializeTypeValue,
@@ -566,19 +566,31 @@ export async function ccdPay(
     /** The chain's CAIP-2 id, which an x402 challenge must name; testnet's
      * unless set. */
     network?: string;
+    /** Signs a claim message with the agent's key (ccd-x402.ts). An x402
+     * payment can't be paid without it, since its PAYMENT-SIGNATURE would
+     * be anyone's to settle. */
+    claim?: (message: string) => Promise<ClaimSignature>;
+    /** Our agent's badge, for a seller that asks for one. */
+    buyer?: BuyerIdentity | null;
   },
 ): Promise<CcdPayReport> {
-  const { guard, node, schema, sender, sponsor, network } = deps;
+  const { guard, node, schema, sender, sponsor, network, claim, buyer = null } = deps;
   // Chain time, not this machine's: the guard checks expiry against it.
   const now = await node.chainTimeMs();
   let request: PayRequest;
   let reference: string | null = null;
   let expiresInS = TX_EXPIRY_S;
-  let x402: { resource: unknown; accepted: unknown } | null = null;
+  let x402: { resource: unknown; accepted: unknown; extensions: Record<string, unknown> | undefined } | null = null;
   if ("x402" in input) {
+    if (claim === undefined) {
+      throw new Error("this tool can't sign a claim, so it pays no x402 challenge");
+    }
     const config = await guardConfig(node, schema);
     const from = requestFromChallenge(input.x402, config.registry, now, sponsor, network);
-    x402 = { resource: from.resource, accepted: from.accepted };
+    // Before anything is paid: a seller that wants a badge we can't show
+    // would take the payment and refuse the resource.
+    const extensions = echoExtensions((input.x402 as Record<string, unknown>).extensions, buyer);
+    x402 = { resource: from.resource, accepted: from.accepted, extensions };
     request = from.request;
     reference = from.reference;
     expiresInS = Math.min(TX_EXPIRY_S, from.accepted.maxTimeoutSeconds as number);
@@ -607,8 +619,14 @@ export async function ccdPay(
         const decision = decisionOf(eventType(schema), sent.events, request);
         const r = report(decision, request, json, deps, sent.tx_hash, reference);
         if (x402 !== null && decision.kind === "Paid") {
-          // What the agent sends back to the resource server.
-          r.text += `\nx402 PAYMENT-SIGNATURE ${paymentHeader(x402.resource, x402.accepted, sent.tx_hash)}`;
+          // What the agent sends back to the resource server. The payment
+          // is made, so a claim that can't be signed is a note, not a throw.
+          try {
+            const signature = await claim!(claimMessage(network ?? TESTNET, sent.tx_hash));
+            r.text += `\nx402 PAYMENT-SIGNATURE ${paymentHeader(x402.resource, x402.accepted, sent.tx_hash, signature, x402.extensions)}`;
+          } catch (e) {
+            r.text += `\nThe claim couldn't be signed (${plain((e as Error).message)}), so there is no PAYMENT-SIGNATURE: do not pay again.`;
+          }
         }
         return r;
       } catch (e) {

@@ -4,6 +4,7 @@
 // No node, no account, no funds.
 
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,13 +22,15 @@ import {
   TransactionHash,
   TransactionKindString,
   TransactionSummaryType,
+  buildBasicAccountSigner,
+  signMessage,
 } from "@concordium/web-sdk";
 
 import { loadSchema } from "../src/ccd-guard.ts";
 import { eventType } from "../src/ccd-pay.ts";
 import type { ItemStatus } from "../src/ccd-send.ts";
 import { type SettleDeps, fileStore, guardPaymentOf, memoryStore, settlePayment, verifyPayment } from "../src/ccd-settle.ts";
-import { MAINNET, TESTNET, challengeReference } from "../src/ccd-x402.ts";
+import { MAINNET, TESTNET, challengeReference, claimMessage } from "../src/ccd-x402.ts";
 
 const AGENT = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
 const SELLER = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
@@ -55,6 +58,39 @@ const REQ = {
   extra: { agentRegistry: "<12802,0>", agentTokenId: "5", feePayer: SPONSOR },
 };
 const REFERENCE = Buffer.from(challengeReference(2, RESOURCE, REQ)).toString("hex");
+
+function key() {
+  const jwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+  return {
+    signer: buildBasicAccountSigner(Buffer.from(jwk.d!, "base64url").toString("hex")),
+    pub: Buffer.from(jwk.x!, "base64url").toString("hex"),
+  };
+}
+const agentKey = key();
+const otherKey = key();
+
+/** Account info with one credential holding one key, or `keys` of them
+ * with that threshold. */
+function accountInfo(address: string, pubs: string[], threshold = 1) {
+  return {
+    accountAddress: AccountAddress.fromBase58(address),
+    accountThreshold: 1,
+    accountCredentials: {
+      0: {
+        value: {
+          contents: {
+            credentialPublicKeys: { threshold, keys: Object.fromEntries(pubs.map((p, i) => [i, { schemeId: "Ed25519", verifyKey: p }])) },
+          },
+        },
+      },
+    },
+  } as never;
+}
+
+/** The agent's claim on a payment, as the pay tool signs it. */
+const claimOf = async (hash = HASH, network = TESTNET, k = agentKey, as = AGENT) =>
+  (await signMessage(AccountAddress.fromBase58(as), claimMessage(network, hash), k.signer)) as Record<string, Record<string, string>>;
+const CLAIM = await claimOf();
 
 function u64(n: bigint): Buffer {
   const b = Buffer.alloc(8);
@@ -123,31 +159,51 @@ function paying(o: { entrypoint?: string; events?: string[]; before?: string[]; 
   } as never;
 }
 
-function deps(status: ItemStatus | (() => Promise<ItemStatus>), over: Partial<SettleDeps> = {}): SettleDeps & { looks: string[] } {
+function deps(
+  status: ItemStatus | (() => Promise<ItemStatus>),
+  over: Partial<SettleDeps> & { keys?: () => Promise<unknown> } = {},
+): SettleDeps & { looks: string[]; keyLooks: string[] } {
   const looks: string[] = [];
+  const keyLooks: string[] = [];
+  const { keys, ...rest } = over;
   return {
     guard: GUARD,
     registry: "<12802,0>",
     sponsor: SPONSOR,
     network: TESTNET,
     types,
+    agent: AGENT,
     node: {
       async status(h) {
         looks.push(h);
         return typeof status === "function" ? status() : status;
       },
+      async accountInfo(a) {
+        keyLooks.push(a);
+        return (keys === undefined ? accountInfo(AGENT, [agentKey.pub]) : await keys()) as never;
+      },
     },
     looks,
-    ...over,
+    keyLooks,
+    ...rest,
   };
 }
 const final = (summary: unknown = paying()): ItemStatus => ({ kind: "finalized", summary: summary as never });
 
-function body(over: { payment?: Record<string, unknown>; req?: Record<string, unknown>; txHash?: unknown; version?: unknown } = {}) {
+function body(
+  over: { payment?: Record<string, unknown>; req?: Record<string, unknown>; txHash?: unknown; version?: unknown; claim?: unknown } = {},
+) {
   const req = { ...REQ, ...over.req };
+  const claim = "claim" in over ? over.claim : CLAIM;
   return {
     x402Version: over.version ?? 2,
-    paymentPayload: { x402Version: 2, resource: RESOURCE, accepted: req, payload: { txHash: over.txHash ?? HASH }, ...over.payment },
+    paymentPayload: {
+      x402Version: 2,
+      resource: RESOURCE,
+      accepted: req,
+      payload: { txHash: over.txHash ?? HASH, ...(claim === undefined ? {} : { claim }) },
+      ...over.payment,
+    },
     paymentRequirements: req,
   };
 }
@@ -213,6 +269,7 @@ test("verify vouches for a final guard payment that matches the requirements, an
   const d = deps(final());
   assert.deepEqual(await verifyPayment(body(), d), { isValid: true, payer: "<1,7>" });
   assert.deepEqual(d.looks, [HASH]);
+  assert.deepEqual(d.keyLooks, [AGENT]);
   assert.deepEqual(await verifyPayment(body(), deps(final(paying({ entrypoint: "approve" })))), { isValid: true, payer: "<1,7>" });
   // Verify doesn't settle: settle still goes through afterwards.
   const store = memoryStore();
@@ -277,8 +334,12 @@ test("a facilitator on another chain settles that chain's requirements only", as
   assert.equal((onTestnet as { invalidReason: string }).invalidReason, "invalid_network");
   const req = { ...REQ, network: LOCAL };
   const ref = Buffer.from(challengeReference(2, RESOURCE, req)).toString("hex");
-  const r = await verifyPayment(body({ req: { network: LOCAL } }), local(final(paying({ events: [paid({ reference: ref })] }))));
+  const onLocal = final(paying({ events: [paid({ reference: ref })] }));
+  const r = await verifyPayment(body({ req: { network: LOCAL }, claim: await claimOf(HASH, LOCAL) }), local(onLocal));
   assert.deepEqual(r, { isValid: true, payer: "<1,7>" });
+  // A claim names its chain: testnet's claim on the same hash doesn't count.
+  const wrong = await verifyPayment(body({ req: { network: LOCAL } }), local(onLocal));
+  assert.equal((wrong as { invalidReason: string }).invalidReason, "invalid_exact_concordium_guard_claim_invalid");
 });
 
 test("what our node says about the hash: absent, not final, unreadable, or failing", async () => {
@@ -297,6 +358,80 @@ test("what our node says about the hash: absent, not final, unreadable, or faili
     assert.match(r.invalidMessage, message, name);
     assert.equal(r.payer, "<1,7>", name);
   }
+});
+
+// ---- The claim ---------------------------------------------------------------
+
+test("only the guard's agent can claim a payment: the hash alone, or another key's claim, doesn't settle it", async () => {
+  // Anyone watching the chain has the hash, the resource and the
+  // requirements. Without the agent's signature they can't take it.
+  const d = { ...deps(final()), store: memoryStore() };
+  const cases: [string, unknown, string][] = [
+    ["no claim", body({ claim: undefined }), "invalid_payload"],
+    ["another key's claim", body({ claim: await claimOf(HASH, TESTNET, otherKey) }), "invalid_exact_concordium_guard_claim_invalid"],
+    ["the agent's claim on another payment", body({ claim: await claimOf("d4".repeat(32)) }), "invalid_exact_concordium_guard_claim_invalid"],
+    ["signed as another account", body({ claim: await claimOf(HASH, TESTNET, agentKey, OTHER) }), "invalid_exact_concordium_guard_claim_invalid"],
+    // The SDK throws on an index the account doesn't have: still a bad claim.
+    ["a credential the account doesn't have", body({ claim: { 1: CLAIM[0] } }), "invalid_exact_concordium_guard_claim_invalid"],
+    ["a key the account doesn't have", body({ claim: { 0: { 1: CLAIM[0][0] } } }), "invalid_exact_concordium_guard_claim_invalid"],
+  ];
+  for (const [name, b, reason] of cases) {
+    const v = await verifyPayment(b, d);
+    assert.equal((v as { invalidReason: string }).invalidReason, reason, name);
+    const st = await settlePayment(b, d);
+    assert.equal(st.success, false, name);
+    assert.equal((st as { errorReason: string }).errorReason, reason, name);
+  }
+  // None of them took the payment: the agent's own claim still settles it.
+  assert.equal((await settlePayment(body(), d)).success, true);
+});
+
+test("a claim's shape is checked before the SDK sees it, so no index counts twice toward a threshold", async () => {
+  const sig = CLAIM[0][0];
+  const shapes: [string, unknown][] = [
+    ["an empty claim", {}],
+    ["a credential with no keys", { 0: {} }],
+    ["an array", [sig]],
+    ["a string", sig],
+    ["an uppercase signature", { 0: { 0: sig.toUpperCase() } }],
+    ["a short signature", { 0: { 0: sig.slice(2) } }],
+    ["a signature that isn't a string", { 0: { 0: 1 } }],
+    ["a signature in an array", { 0: { 0: [sig] } }],
+    // The SDK counts keys by Object.keys and looks them up by Number(): "0"
+    // and "00" would be two signatures from one key.
+    ["key 0 twice", { 0: { 0: sig, "00": sig } }],
+    ["credential 0 twice", { 0: { 0: sig }, "00": { 0: sig } }],
+    ["a negative index", { "-1": { 0: sig } }],
+    ["a huge index", { 1000: { 0: sig } }],
+  ];
+  for (const [name, claim] of shapes) {
+    const d = deps(final());
+    const r = (await verifyPayment(body({ claim }), d)) as { invalidReason: string; invalidMessage: string };
+    assert.equal(r.invalidReason, "invalid_payload", name);
+    assert.match(r.invalidMessage, /payload\.claim is not an account signature/, name);
+    assert.deepEqual(d.keyLooks, [], name);
+  }
+  // Why "key 0 twice" must be refused: a 2-of-2 account would read it as met.
+  const second = key();
+  const twoOfTwo = deps(final(), { keys: async () => accountInfo(AGENT, [agentKey.pub, second.pub], 2) });
+  const both = { 0: { 0: sig, 1: (await claimOf(HASH, TESTNET, second))[0][0] } };
+  assert.equal((await verifyPayment(body({ claim: both }), twoOfTwo)).isValid, true);
+  assert.equal((await verifyPayment(body({ claim: { 0: { 0: sig } } }), twoOfTwo)).isValid, false);
+});
+
+test("the agent's keys come from our node, and a node that fails is an error, not a bad claim", async () => {
+  const down = deps(final(), { keys: async () => { throw new Error("UNAVAILABLE"); } });
+  const r = (await verifyPayment(body(), down)) as { invalidReason: string; invalidMessage: string };
+  assert.equal(r.invalidReason, "unexpected_verify_error");
+  assert.match(r.invalidMessage, /the agent's keys: UNAVAILABLE/);
+  // A payment that doesn't match says so before the keys are read.
+  const other = deps(final(paying({ events: [paid({ amount: 1n })], transfers: [transferred(SELLER, 1n)] })));
+  assert.match(((await verifyPayment(body(), other)) as { invalidReason: string }).invalidReason, /_amount_mismatch$/);
+  assert.deepEqual(other.keyLooks, []);
+  // The keys are the guard's agent's, as the facilitator was started with.
+  const moved = deps(final(), { agent: OTHER, keys: async () => accountInfo(OTHER, [otherKey.pub]) });
+  assert.equal(((await verifyPayment(body(), moved)) as { invalidReason: string }).invalidReason, "invalid_exact_concordium_guard_claim_invalid");
+  assert.deepEqual(moved.keyLooks, [OTHER]);
 });
 
 // ---- /settle ---------------------------------------------------------------

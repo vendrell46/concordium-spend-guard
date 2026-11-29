@@ -214,11 +214,101 @@ export function requestFromChallenge(
   throw new Error(`the guard can't pay this challenge: ${reasons.join("; ")}`);
 }
 
+// ---- Claiming a payment ------------------------------------------------------
+//
+// A guarded payment is on chain before the resource server sees it, so its
+// hash is public the moment it is final: anyone watching the guard's `Paid`
+// events, who has fetched the same 402, can build the PaymentPayload and
+// settle it first, and the agent that paid gets "already settled". So the
+// payload also carries the guard's agent's signature over the hash, which
+// only the holder of the agent's key can make; our facilitator checks it
+// against the agent's keys on chain (ccd-settle.ts). It is a Concordium
+// account message signature, which the SDK prefixes with the account's
+// address and eight zero bytes, so it can never be a transaction.
+
+export const CLAIM_DOMAIN = "concordium-spend-guard/x402/claim/v1";
+
+/** The message the guard's agent signs to claim a payment. */
+export function claimMessage(network: string, txHash: string): string {
+  return `${CLAIM_DOMAIN}/${network}/${txHash}`;
+}
+
+/** A Concordium account signature: credential index, then key index, to
+ * the signature in hex. */
+export type ClaimSignature = Record<string, Record<string, string>>;
+
+// ---- The buyer's badge, an x402 extension ---------------------------------
+//
+// A seller may want to know which accountable agent it sells to. It says so
+// in its 402 with this extension; the buyer echoes it, appending its agent's
+// token id and its Agent Card's bytes (base64). The seller checks the card
+// against the registry, and the card's guard against the guard that paid
+// (ccd-seller.ts). The card is public, so the bytes alone prove nothing
+// about who sent them: the claim signature above does, since it is the
+// agent's key that the card and the guard both name.
+
+export const BUYER_EXTENSION = "concordium-buyer-badge";
+
+export interface BuyerIdentity {
+  /** The buyer's token id in the guard's registry, decimal. */
+  agentTokenId: string;
+  /** The Agent Card's exact bytes, whose SHA-256 is the entry's metadata_hash. */
+  card: Uint8Array;
+}
+
+/** What to echo for the challenge's extensions: the buyer extension with
+ * our identity appended, when the challenge asks for it. Throws, before
+ * anything is paid, when it asks for a badge we have none to show, or when
+ * its info isn't ours to read: paying first would buy nothing. Other
+ * extensions are echoed unchanged, as x402 asks. */
+export function echoExtensions(extensions: unknown, buyer: BuyerIdentity | null): Record<string, unknown> | undefined {
+  if (extensions === undefined) {
+    return undefined;
+  }
+  if (!isObject(extensions)) {
+    throw new Error("the challenge's extensions are not an object");
+  }
+  const out: Record<string, unknown> = { ...extensions };
+  const ours = extensions[BUYER_EXTENSION];
+  if (ours === undefined) {
+    return out;
+  }
+  if (!isObject(ours) || !isObject(ours.info)) {
+    throw new Error(`the challenge's ${BUYER_EXTENSION} extension has no info`);
+  }
+  if (ours.info.agentTokenId !== undefined || ours.info.card !== undefined) {
+    throw new Error(`the challenge's ${BUYER_EXTENSION} extension already names a buyer`);
+  }
+  if (buyer === null) {
+    if (ours.info.required === true) {
+      throw new Error("the seller sells only to agents with a badge, and this tool has no Agent Card configured");
+    }
+    return out;
+  }
+  out[BUYER_EXTENSION] = {
+    ...ours,
+    info: { ...ours.info, agentTokenId: buyer.agentTokenId, card: Buffer.from(buyer.card).toString("base64") },
+  };
+  return out;
+}
+
 /** The x402 PaymentPayload for a guarded payment that is on chain, as the
  * PAYMENT-SIGNATURE header carries it (base64 of its JSON). The payload is
- * the transaction's hash; our facilitator's /verify reads the rest from the
- * chain (ccd-settle.ts). */
-export function paymentHeader(resource: unknown, accepted: unknown, txHash: string): string {
-  const payment = { x402Version: 2, resource, accepted, payload: { txHash } };
+ * the transaction's hash and the agent's claim on it; our facilitator's
+ * /verify reads the rest from the chain (ccd-settle.ts). */
+export function paymentHeader(
+  resource: unknown,
+  accepted: unknown,
+  txHash: string,
+  claim: ClaimSignature,
+  extensions?: Record<string, unknown>,
+): string {
+  const payment = {
+    x402Version: 2,
+    resource,
+    accepted,
+    payload: { txHash, claim },
+    ...(extensions === undefined ? {} : { extensions }),
+  };
   return Buffer.from(JSON.stringify(payment), "utf8").toString("base64");
 }

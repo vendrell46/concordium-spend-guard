@@ -3,14 +3,19 @@
 // wire the sender to our facilitator. Kept here, not in bin/, so the tests
 // can run all of it against mocks.
 
-import { buildBasicAccountSigner } from "@concordium/web-sdk";
+import { readFile } from "node:fs/promises";
+
+import { AccountAddress, buildBasicAccountSigner, signMessage } from "@concordium/web-sdk";
 import type { AccountSigner } from "@concordium/web-sdk";
+
+import { CARD_MAX_BYTES } from "./ccd-card.ts";
 
 import { accountJson } from "./ccd-guard.ts";
 import { type GrpcLike, type GuardAddress, type SenderGrpcLike, chainOf, genesisHash, grpcGuardNode, grpcSenderNode } from "./ccd-node.ts";
 import { type CcdPayReport, ccdPay, checkAgent, guardConfig, parseCcdPayInput } from "./ccd-pay.ts";
 import { type Facilitator, type Handover, ccdSender } from "./ccd-send.ts";
 import { sameAccount } from "./ccd-sign.ts";
+import type { BuyerIdentity, ClaimSignature } from "./ccd-x402.ts";
 import { printable } from "./display.ts";
 
 export interface CcdSettings {
@@ -24,6 +29,9 @@ export interface CcdSettings {
   facilitatorUrl: string;
   /** Dust the agent's account may hold, in microCCD; none by default. */
   allowedMicroCcd: bigint;
+  /** Our agent's badge for sellers that ask: its token id and the path of
+   * its Agent Card's bytes. Both or neither. */
+  buyer: { agentTokenId: string; cardFile: string } | null;
 }
 
 export type Env = Record<string, string | undefined>;
@@ -103,6 +111,14 @@ export function readSettings(env: Env): CcdSettings {
   if (sameAccount(agent, sponsor)) {
     throw new Error("CSG_SPONSOR can't be the agent's own account");
   }
+  const buyerAgent = env.CSG_BUYER_AGENT ?? "";
+  const cardFile = env.CSG_BUYER_CARD ?? "";
+  if ((buyerAgent === "") !== (cardFile === "")) {
+    throw new Error("CSG_BUYER_AGENT and CSG_BUYER_CARD go together");
+  }
+  if (buyerAgent !== "" && !/^(?:0|[1-9]\d{0,19})$/.test(buyerAgent)) {
+    throw new Error("CSG_BUYER_AGENT must be the buyer's token id in decimal");
+  }
   return {
     node,
     guard: contractAddress(setting(env, "CSG_GUARD"), "CSG_GUARD"),
@@ -111,6 +127,7 @@ export function readSettings(env: Env): CcdSettings {
     sponsor,
     facilitatorUrl: url.href.replace(/\/$/, ""),
     allowedMicroCcd: BigInt(dust),
+    buyer: buyerAgent === "" ? null : { agentTokenId: buyerAgent, cardFile },
   };
 }
 
@@ -198,10 +215,27 @@ export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promi
     // approver could approve what it sponsors: keep the roles apart.
     throw new Error("the facilitator's account is the guard's owner or approver");
   }
+  const signer = deps.signer ?? buildBasicAccountSigner(settings.agentKey);
+  // A claim is checked against the account the node names for these keys,
+  // so it is signed for that address, whichever alias the guard holds. Read
+  // at the first claim and kept.
+  let claimAccount: Promise<AccountAddress.Type> | null = null;
+  const claim = async (message: string) => {
+    claimAccount ??= client.getAccountInfo(AccountAddress.fromBase58(settings.agent)).then((info) => info.accountAddress);
+    return (await signMessage(await claimAccount, message, signer)) as ClaimSignature;
+  };
+  let buyer: BuyerIdentity | null = null;
+  if (settings.buyer !== null) {
+    const card = new Uint8Array(await readFile(settings.buyer.cardFile));
+    if (card.length === 0 || card.length > CARD_MAX_BYTES) {
+      throw new Error(`CSG_BUYER_CARD must be an Agent Card of 1 to ${CARD_MAX_BYTES} bytes`);
+    }
+    buyer = { agentTokenId: settings.buyer.agentTokenId, card };
+  }
   const sender = ccdSender({
     guard: settings.guard,
     agent: settings.agent,
-    signer: deps.signer ?? buildBasicAccountSigner(settings.agentKey),
+    signer,
     sponsor: settings.sponsor,
     node: grpcSenderNode(client),
     facilitator,
@@ -216,5 +250,7 @@ export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promi
       sponsor: settings.sponsor,
       // An x402 challenge must name this chain: testnet, or a local chain.
       network: `ccd:${genesis.slice(0, 32)}`,
+      claim,
+      buyer,
     });
 }

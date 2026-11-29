@@ -4,7 +4,9 @@
 
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
@@ -65,6 +67,11 @@ test("the settings come from the environment, TLS unless the node is local", () 
     sponsor: SPONSOR,
     facilitatorUrl: "https://facilitator.example.test",
     allowedMicroCcd: 0n,
+    buyer: null,
+  });
+  assert.deepEqual(readSettings({ ...ENV, CSG_BUYER_AGENT: "1552", CSG_BUYER_CARD: "/c/buyer.json" }).buyer, {
+    agentTokenId: "1552",
+    cardFile: "/c/buyer.json",
   });
   assert.equal(readSettings({ ...ENV, CSG_NODE: "localhost:20100" }).node.tls, false);
   assert.equal(readSettings({ ...ENV, CSG_NODE: "127.0.0.1:20100" }).node.tls, false);
@@ -106,6 +113,10 @@ test("a setting that's missing or wrong stops it, and the key never shows in the
     [{ CSG_AGENT: "nope" }, /CSG_AGENT.*not a Concordium account/],
     [{ CSG_SPONSOR: BOB }, /CSG_SPONSOR can't be the agent's own account/],
     [{ CSG_GUARD: "1,7" }, /CSG_GUARD must be a contract address/],
+    [{ CSG_BUYER_AGENT: "1552" }, /CSG_BUYER_AGENT and CSG_BUYER_CARD go together/],
+    [{ CSG_BUYER_CARD: "/c/buyer.json" }, /CSG_BUYER_AGENT and CSG_BUYER_CARD go together/],
+    [{ CSG_BUYER_AGENT: "01552", CSG_BUYER_CARD: "/c" }, /CSG_BUYER_AGENT must be the buyer's token id/],
+    [{ CSG_BUYER_AGENT: "-1", CSG_BUYER_CARD: "/c" }, /CSG_BUYER_AGENT must be the buyer's token id/],
   ];
   for (const [change, why] of cases) {
     assert.throws(() => readSettings({ ...ENV, ...change }), (e: Error) => {
@@ -231,9 +242,10 @@ const MAINNET_GENESIS = `9dd9ca4d19e9393877d2c44b70f89acb${"00".repeat(16)}`;
 // Chain time such that a 600 s expiry lands on the vectors' Paid event.
 const CHAIN_MS = 1_795_003_600_000 - 600_000;
 
+const AGENT_JWK = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
+const AGENT_PUB = Buffer.from(AGENT_JWK.x!, "base64url").toString("hex");
 function agentSigner() {
-  const jwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
-  return buildBasicAccountSigner(Buffer.from(jwk.d!, "base64url").toString("hex"));
+  return buildBasicAccountSigner(Buffer.from(AGENT_JWK.d!, "base64url").toString("hex"));
 }
 
 /** A node over the SDK's answer shapes: the vectors' `view` (agent BOB,
@@ -259,7 +271,19 @@ function client(over: { genesis?: string; balance?: bigint; events?: string[] } 
       },
       async getAccountInfo(a: AccountAddress.Type) {
         calls.push(`balance ${a.address}`);
-        return { accountAmount: CcdAmount.fromMicroCcd(over.balance ?? 0n) } as never;
+        // The agent's one key, for the facilitator's check of its claims.
+        // The node names an account by its canonical address, which needn't
+        // be the alias the guard holds: here it never is.
+        const bytes = Buffer.from(a.decodedAddress);
+        bytes[31] ^= 1;
+        return {
+          accountAddress: AccountAddress.fromBuffer(bytes),
+          accountAmount: CcdAmount.fromMicroCcd(over.balance ?? 0n),
+          accountThreshold: 1,
+          accountCredentials: {
+            0: { value: { contents: { credentialPublicKeys: { threshold: 1, keys: { 0: { schemeId: "Ed25519", verifyKey: AGENT_PUB } } } } } },
+          },
+        } as never;
       },
       async getNextAccountNonce(a: AccountAddress.Type) {
         calls.push(`nonce ${a.address}`);
@@ -426,14 +450,21 @@ test("x402 end to end: the tool pays, and our facilitator verifies and settles i
     const m = /\nx402 PAYMENT-SIGNATURE ([A-Za-z0-9+/=]+)$/.exec(r.text);
     assert.ok(m, r.text);
     const payment = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
-    assert.deepEqual(payment, { x402Version: 2, resource, accepted, payload: { txHash: r.tx_hash } });
+    assert.deepEqual(Object.keys(payment.payload), ["txHash", "claim"]);
+    assert.deepEqual({ ...payment, payload: { txHash: payment.payload.txHash } }, { x402Version: 2, resource, accepted, payload: { txHash: r.tx_hash } });
 
     // The resource server hands it to our facilitator with its own
-    // requirements; the facilitator reads the payment from the chain.
-    const deps = { guard: settings.guard, registry: "<12802,0>", sponsor: SPONSOR, network, types: eventType(schema), node: grpcSenderNode(c.client as never) };
+    // requirements; the facilitator reads the payment from the chain, and
+    // the claim against the agent's keys.
+    const node = { ...grpcSenderNode(c.client as never), accountInfo: (a: string) => c.client.getAccountInfo(AccountAddress.fromBase58(a)) as never };
+    const deps = { guard: settings.guard, registry: "<12802,0>", sponsor: SPONSOR, network, types: eventType(schema), agent: BOB, node };
     const request = { x402Version: 2, paymentPayload: payment, paymentRequirements: accepted };
     assert.deepEqual(await verifyPayment(request, deps), { isValid: true, payer: "<1,7>" }, network);
     const store = memoryStore();
+    // Someone who saw the hash on chain, without the agent's key, can't
+    // take it first.
+    const stripped = { ...request, paymentPayload: { ...payment, payload: { txHash: r.tx_hash } } };
+    assert.equal((await settlePayment(stripped, { ...deps, store })).success, false);
     assert.equal((await settlePayment(request, { ...deps, store })).success, true);
     assert.equal((await settlePayment(request, { ...deps, store })).success, false);
 
@@ -441,6 +472,23 @@ test("x402 end to end: the tool pays, and our facilitator verifies and settles i
     const other = { ...accepted, network: network === TESTNET ? "ccd:12121212121212121212121212121212" : TESTNET };
     await assert.rejects(run({ x402: { x402Version: 2, resource, accepts: [other] } }), /network/);
   }
+  // With a buyer card configured, a seller asking for a badge gets it.
+  const dir = mkdtempSync(join(tmpdir(), "csg-card-"));
+  writeFileSync(join(dir, "card.json"), '{"card":1}');
+  const bResource = { url: "https://api.example.test/data" };
+  const bAccepted = { scheme: "exact", network: TESTNET, amount: "1500000", asset: "CCD", payTo: BOB, maxTimeoutSeconds: 60, extra: { agentRegistry: "<12802,0>", agentTokenId: "5" } };
+  const asks = { "concordium-buyer-badge": { info: { required: true, registry: "<12802,0>" }, schema: {} } };
+  const withCard = await startCcdPay(
+    { ...settings, buyer: { agentTokenId: "1552", cardFile: join(dir, "card.json") } },
+    { client: client({ events: [paidWith(challengeReference(2, bResource, bAccepted))] }).client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() },
+  );
+  const carded = await withCard({ x402: { x402Version: 2, resource: bResource, accepts: [bAccepted], extensions: asks } });
+  const sent = JSON.parse(Buffer.from(/\nx402 PAYMENT-SIGNATURE ([A-Za-z0-9+/=]+)$/.exec(carded.text)![1], "base64").toString("utf8"));
+  assert.deepEqual(sent.extensions["concordium-buyer-badge"].info, { required: true, registry: "<12802,0>", agentTokenId: "1552", card: Buffer.from('{"card":1}').toString("base64") });
+  // Without one, the same challenge isn't paid.
+  const bare = await startCcdPay(settings, { client: client().client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() });
+  await assert.rejects(bare({ x402: { x402Version: 2, resource: bResource, accepts: [bAccepted], extensions: asks } }), /no Agent Card configured/);
+
   // A refused x402 payment carries no header.
   const c = client({ events: [vectors.events.find((v) => v.case === "Refused")!.hex] });
   const run = await startCcdPay(settings, { client: c.client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() });
@@ -448,4 +496,25 @@ test("x402 end to end: the tool pays, and our facilitator verifies and settles i
   const refused = await run({ x402: { x402Version: 2, resource: { url: "https://a.example.test" }, accepts: [accepted] } });
   assert.equal(refused.status, "refused", refused.text);
   assert.ok(!refused.text.includes("PAYMENT-SIGNATURE"));
+});
+
+test("the buyer's card is read at start: 1 byte to 64 KiB, or it doesn't start", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "csg-card-"));
+  const f = cosigning().facilitator;
+  const card = join(dir, "card.json");
+  for (const [bytes, ok] of [
+    [Buffer.alloc(0), false],
+    [Buffer.alloc(1, 0x7b), true],
+    [Buffer.alloc(65_536, 0x20), true],
+    [Buffer.alloc(65_537, 0x20), false],
+  ] as const) {
+    writeFileSync(card, bytes);
+    const start = startCcdPay({ ...settings, buyer: { agentTokenId: "1552", cardFile: card } }, { client: client().client as never, schema, facilitator: f });
+    if (ok) await start;
+    else await assert.rejects(start, /CSG_BUYER_CARD must be an Agent Card of 1 to 65536 bytes/, String(bytes.length));
+  }
+  await assert.rejects(
+    startCcdPay({ ...settings, buyer: { agentTokenId: "1552", cardFile: join(dir, "missing.json") } }, { client: client().client as never, schema, facilitator: f }),
+    /ENOENT/,
+  );
 });

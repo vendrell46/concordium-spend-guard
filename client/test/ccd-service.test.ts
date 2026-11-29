@@ -13,11 +13,21 @@ import { test } from "node:test";
 import {
   AccountAddress,
   BlockHash,
+  CcdAmount,
+  ContractAddress,
+  ContractEvent,
   Energy,
+  Parameter,
+  ReceiveName,
   ReturnValue,
   Transaction,
+  TransactionEventTag,
   TransactionHash,
+  TransactionKindString,
+  TransactionStatusEnum,
+  TransactionSummaryType,
   buildBasicAccountSigner,
+  signMessage,
 } from "@concordium/web-sdk";
 
 import type { Sponsored } from "../src/ccd-facilitator.ts";
@@ -34,7 +44,7 @@ import {
   readFacilitatorSettings,
   startFacilitator,
 } from "../src/ccd-service.ts";
-import { TESTNET } from "../src/ccd-x402.ts";
+import { TESTNET, challengeReference, claimMessage } from "../src/ccd-x402.ts";
 
 const TOKEN = "t".repeat(40);
 const ALICE = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
@@ -381,7 +391,58 @@ function accountInfo(address: string, pub: string) {
 
 const payReturn = (c: string) => Buffer.from(vectors.return_values.find((v) => v.entrypoint === "pay" && v.case === c)!.hex, "hex");
 
-function mockClient(over: { genesis?: string; pub?: string; sentHash?: string } = {}) {
+/** A finalized `pay` of the guard <1,7> paying ALICE 1 microCCD for agent 5,
+ * with `reference`, as our node would report it. */
+function paidSummary(hash: string, reference: Uint8Array) {
+  const guard = ContractAddress.create(1n, 7n);
+  const u64 = (n: bigint) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(n);
+    return b;
+  };
+  const paid = Buffer.concat([
+    Buffer.from([2]),
+    u64(3n),
+    Buffer.from([8]),
+    u64(5n),
+    Buffer.from(AccountAddress.fromBase58(ALICE).decodedAddress),
+    u64(1n),
+    Buffer.from(reference),
+    Buffer.from([0]),
+  ]).toString("hex");
+  return {
+    status: TransactionStatusEnum.Finalized,
+    outcome: {
+      blockHash: BlockHash.fromHexString("ee".repeat(32)),
+      summary: {
+        type: TransactionSummaryType.AccountTransaction,
+        hash: TransactionHash.fromHexString(hash),
+        index: 0n,
+        energyCost: Energy.create(1800n),
+        cost: 1n,
+        sender: AccountAddress.fromBase58(BOB),
+        transactionType: TransactionKindString.Update,
+        events: [
+          { tag: TransactionEventTag.Interrupted, address: guard, events: [] },
+          { tag: TransactionEventTag.Transferred, from: guard, to: AccountAddress.fromBase58(ALICE), amount: CcdAmount.fromMicroCcd(1n) },
+          { tag: TransactionEventTag.Resumed, address: guard, success: true },
+          {
+            tag: TransactionEventTag.Updated,
+            address: guard,
+            instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(BOB) },
+            amount: CcdAmount.zero(),
+            contractVersion: 1,
+            message: Parameter.empty(),
+            receiveName: ReceiveName.fromString("ccd_spend_guard.pay"),
+            events: [ContractEvent.fromHexString(paid)],
+          },
+        ],
+      },
+    },
+  };
+}
+
+function mockClient(over: { genesis?: string; pub?: string; sentHash?: string; status?: unknown } = {}) {
   const calls: string[] = [];
   return {
     calls,
@@ -408,6 +469,7 @@ function mockClient(over: { genesis?: string; pub?: string; sentHash?: string } 
         throw new Error("not used");
       },
       async getBlockItemStatus() {
+        if (over.status !== undefined) return over.status as never;
         throw Object.assign(new Error("not found"), { code: "NOT_FOUND" });
       },
       async sendTransaction(tx: Transaction.Finalized) {
@@ -462,6 +524,27 @@ test("started: one kind on our chain, our fee payer, and the guard's agent and r
     paymentRequirements: { scheme: "exact", network: TESTNET, asset: "CCD", amount: "1", payTo: ALICE, maxTimeoutSeconds: 60, extra: { agentRegistry: "<12802,0>", agentTokenId: "5" } },
   });
   assert.deepEqual(v, { isValid: false, invalidReason: "invalid_transaction_state", invalidMessage: "our node doesn't know this transaction", payer: "<1,7>" });
+});
+
+test("started, /verify checks a payment's claim against the guard's agent's keys", async () => {
+  const resource = { url: "https://a.example.test" };
+  const req = { scheme: "exact", network: TESTNET, asset: "CCD", amount: "1", payTo: ALICE, maxTimeoutSeconds: 60, extra: { agentRegistry: "<12802,0>", agentTokenId: "5" } };
+  const hash = "ab".repeat(32);
+  const c = mockClient({ status: paidSummary(hash, challengeReference(2, resource, req)) });
+  const s = await startFacilitator(settings, { client: c.client as never, schema, store: memoryStore(), signer: sponsorKey.signer });
+  // Every account in this mock has sponsorKey's key, so the agent's claim
+  // is made with it, as BOB, the guard's agent.
+  const claimAs = async (who: string) => signMessage(AccountAddress.fromBase58(who), claimMessage(TESTNET, hash), sponsorKey.signer);
+  const body = (claim: unknown) => ({
+    x402Version: 2,
+    paymentPayload: { x402Version: 2, resource, accepted: req, payload: { txHash: hash, claim } },
+    paymentRequirements: req,
+  });
+  c.calls.length = 0;
+  assert.deepEqual(await s.deps.verify(body(await claimAs(BOB))), { isValid: true, payer: "<1,7>" });
+  assert.deepEqual(c.calls, [`keys ${BOB}`]);
+  const asSponsor = await s.deps.verify(body(await claimAs(SPONSOR)));
+  assert.equal((asSponsor as { invalidReason: string }).invalidReason, "invalid_exact_concordium_guard_claim_invalid");
 });
 
 test("started, /sponsor sponsors the guard's agent's pay through our node, within the budget", async () => {

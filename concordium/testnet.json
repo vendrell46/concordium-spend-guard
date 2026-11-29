@@ -42,6 +42,10 @@
     {
       "step": "anchor the buyer's card",
       "hash": "31ccb2b931188c8b94a50a07d7d515670025cee779928c468f26b231cb1d4671"
+    },
+    {
+      "step": "x402: buyer 1552 buys the seller's report, 1 CCD to agent 1491",
+      "hash": "95a1141a9f2356d983ebd2b6c6fb81eec2b3701df48036f3d0869f7d422a633b"
     }
   ],
   "buyerAgent": "1552",

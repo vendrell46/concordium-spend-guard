@@ -14,7 +14,11 @@
 //   `Paid` names;
 // - the `Paid` names the requirements' agent, `payTo` and `amount`, and the
 //   reference the `pay` tool computed from this challenge (ccd-x402.ts), so
-//   a payment for another price, payee or resource doesn't count.
+//   a payment for another price, payee or resource doesn't count;
+// - the payload's `claim` is the guard's agent's signature over the hash
+//   (ccd-x402.ts), checked against the agent's keys on chain. The hash is
+//   public once the payment is final, so without it anyone watching the
+//   chain could settle the agent's payment before the agent does.
 //
 // `/verify` is read-only, as x402 requires. `/settle` checks the same and
 // then records the hash, once: a payment buys one settlement, so the same
@@ -32,15 +36,16 @@ import {
   TransactionHash,
   TransactionKindString,
   TransactionSummaryType,
+  verifyMessageSignature,
 } from "@concordium/web-sdk";
-import type { BlockItemSummary } from "@concordium/web-sdk";
+import type { AccountInfo, AccountTransactionSignature, BlockItemSummary } from "@concordium/web-sdk";
 
 import { CONTRACT, u64 } from "./ccd-guard.ts";
 import type { GuardAddress } from "./ccd-node.ts";
 import { submissionOf } from "./ccd-node.ts";
 import { type GuardEvent, decodeEvent } from "./ccd-pay.ts";
 import type { ItemStatus } from "./ccd-send.ts";
-import { canonicalJson, challengeReference, registryJson, requirementsProblem } from "./ccd-x402.ts";
+import { canonicalJson, challengeReference, claimMessage, registryJson, requirementsProblem } from "./ccd-x402.ts";
 import { plain } from "./display.ts";
 
 export type Paid = Extract<GuardEvent, { kind: "Paid" }>;
@@ -157,6 +162,24 @@ export function memoryStore(): SettledStore {
 }
 
 const HASH = /^[0-9a-f]{64}$/;
+const SIGNATURE = /^[0-9a-f]{128}$/;
+const INDEX = /^(?:0|[1-9]\d{0,2})$/;
+
+/** A claim's shape: credential index to key index to an ed25519 signature
+ * in hex, at least one of each. Anything else is refused before it reaches
+ * the SDK. */
+function claimShape(claim: unknown): claim is AccountTransactionSignature {
+  if (!isObject(claim) || Object.keys(claim).length === 0) {
+    return false;
+  }
+  return Object.entries(claim).every(
+    ([cred, keys]) =>
+      INDEX.test(cred) &&
+      isObject(keys) &&
+      Object.keys(keys).length > 0 &&
+      Object.entries(keys).every(([key, sig]) => INDEX.test(key) && typeof sig === "string" && SIGNATURE.test(sig)),
+  );
+}
 
 /** A store kept in a file, one hash per line, read once at start. A line
  * that isn't a hash stops the start: a damaged record mustn't be read as
@@ -199,7 +222,10 @@ export interface SettleDeps {
   network: string;
   /** The schema's event type. */
   types: Uint8Array;
-  node: { status(txHash: string): Promise<ItemStatus> };
+  /** The guard's agent, as the guard names it: the one account whose key
+   * can claim the guard's payments. */
+  agent: string;
+  node: { status(txHash: string): Promise<ItemStatus>; accountInfo(address: string): Promise<AccountInfo> };
 }
 
 type Checked = { ok: true; txHash: string } | { ok: false; reason: string; message: string; txHash: string };
@@ -293,6 +319,26 @@ async function check(body: unknown, deps: SettleDeps): Promise<Checked> {
   }
   if (paid.reference !== reference) {
     return no(`${PREFIX}_reference_mismatch`, "the payment was for another challenge", txHash);
+  }
+  // Last, so a payment that doesn't match says so first.
+  if (!claimShape(payload.claim)) {
+    return no("invalid_payload", "payload.claim is not an account signature", txHash);
+  }
+  let info: AccountInfo;
+  try {
+    info = await deps.node.accountInfo(deps.agent);
+  } catch (e) {
+    return no("unexpected_verify_error", `the agent's keys: ${(e as Error).message}`, txHash);
+  }
+  let claimed: boolean;
+  try {
+    claimed = await verifyMessageSignature(claimMessage(deps.network, txHash), payload.claim, info);
+  } catch {
+    // The SDK throws for a credential or key index the account doesn't have.
+    claimed = false;
+  }
+  if (!claimed) {
+    return no(`${PREFIX}_claim_invalid`, "the claim isn't signed by the guard's agent", txHash);
   }
   return { ok: true, txHash };
 }
