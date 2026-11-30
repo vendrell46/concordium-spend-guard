@@ -654,6 +654,66 @@ fn the_client_vectors_are_current() {
                 amount: Amount::from_ccd(1),
             },
         ),
+        // The rest are what only the record export reads (ccd-record.ts):
+        // one of each, with values whose byte order shows.
+        (
+            "Deposited, from a contract",
+            GuardEvent::Deposited {
+                from: Address::Contract(ContractAddress::new(256, 1)),
+                amount: Amount::from_micro_ccd(258),
+            },
+        ),
+        (
+            "Withdrawn",
+            GuardEvent::Withdrawn {
+                to: BOB,
+                amount: Amount::from_micro_ccd(u64::MAX),
+            },
+        ),
+        (
+            "PolicySet",
+            GuardEvent::PolicySet {
+                policy: Policy {
+                    per_payment_max: Amount::from_micro_ccd(3_000_001),
+                    daily_max: Amount::from_micro_ccd(10_000_256),
+                    approval_above: Amount::from_micro_ccd(2_000_000),
+                },
+            },
+        ),
+        ("PausedSet", GuardEvent::PausedSet { paused: true }),
+        ("PausedSet, false", GuardEvent::PausedSet { paused: false }),
+        ("AgentSet", GuardEvent::AgentSet { agent: BOB }),
+        ("ApproverSet", GuardEvent::ApproverSet { approver: ALICE }),
+        (
+            "RegistrySet",
+            GuardEvent::RegistrySet {
+                registry: ContractAddress::new(12802, 258),
+            },
+        ),
+        (
+            "Cancelled, agent changed",
+            GuardEvent::Cancelled {
+                request_id: (1 << 53) + 1,
+                reason: CancelReason::AgentChanged,
+            },
+        ),
+        (
+            "Cancelled, registry changed",
+            GuardEvent::Cancelled {
+                request_id: 7,
+                reason: CancelReason::RegistryChanged,
+            },
+        ),
+        (
+            "Initialized",
+            GuardEvent::Initialized {
+                owner: ALICE,
+                agent: BOB,
+                approver: AccountAddress(core::array::from_fn(|i| i as u8)),
+                registry: ContractAddress::new(u64::MAX, 1),
+                policy: policy(),
+            },
+        ),
     ]
     .iter()
     .map(|(case, e)| vector(case, "event", &ev, &to_bytes(e)))

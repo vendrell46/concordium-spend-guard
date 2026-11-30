@@ -20,6 +20,7 @@
     "csg-approve": "bin/csg-approve.ts",
     "csg-facilitator": "bin/csg-facilitator.ts",
     "csg-pay-mcp": "bin/csg-pay-mcp.ts",
+    "csg-record": "bin/csg-record.ts",
     "csg-seller": "bin/csg-seller.ts",
     "nsg-approve": "bin/nsg-approve.ts",
     "nsg-pay-mcp": "bin/nsg-pay-mcp.ts"

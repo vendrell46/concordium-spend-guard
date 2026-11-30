@@ -269,6 +269,44 @@ The demo's resource server ([`client/bin/csg-seller.ts`](../client/bin/csg-selle
 
 It refuses to start on mainnet and unless the seller's entry is `Active` with a wallet.
 
+## The record: `csg-record`
+
+`csg-record` (`client/src/ccd-record.ts`) writes the guard's record from the chain: every event it logged, in order, each with its transaction, block, time and sender, and a table of requests from what the agent asked to how each one ended. It reads only: no key, no account, nothing signed.
+
+```
+CSG_NODE=grpc.testnet.concordium.com:20000 CSG_GUARD="<13159,0>" node client/bin/csg-record.ts --md > record.md
+```
+
+Without `--md` it prints the record as JSON (format `concordium-spend-guard/record/v1`). It exits 0 when the record is complete, 2 when a check failed, 1 on an error. [`record/testnet.md`](record/testnet.md) and [`record/testnet.json`](record/testnet.json) are the testnet guard's, written on 30 Nov.
+
+**Where it reads from.** A Concordium node has no index by contract, so the transactions come from the wallet-proxy's history of each account that ever held a role in the guard: the owner, every agent and every approver its events name (`CSG_WALLET_PROXY` overrides the proxy the network's genesis picks). Every hash it lists is read again from our node, so the proxy can leave something out, but it can't put anything in. The checks then say whether anything was left out:
+
+| Check | What it shows |
+| --- | --- |
+| It starts at the guard's creation | exactly one `Initialized`, the first event, logged by `init` from the account that owns the guard |
+| Every event reads | each of the fourteen kinds read at its exact size, checked against the guard's own vectors |
+| Every transaction the roles sent was read | for each role's account, as many transactions found, sent by it, as its nonce at the last block says it sent (by account, so an alias counts) |
+| Every request is here, once, in order | request ids 0 to `next_request_id - 1`, each decided once by the agent's `pay`, logged as the agent asked (the parameter is read from the chain), and each held one ended at most once, by the approver's `approve` for a payment |
+| What waits is what the record holds | the held requests that haven't ended are exactly the guard's `pendingIds` |
+| The balance is what came in less what went out | deposits less withdrawals and payments equal the guard's balance, and each call's transfers out are exactly the `Paid` and `Withdrawn` events it logged |
+| The rules the record ends with are the guard's | the agent, approver, registry, policy and pause the events leave are the guard's `view` |
+| Every transaction listed is on the node | no hash the proxy listed is missing from the node |
+
+Everything is read at one block, the last final one when it starts: the state, the nonces, and only transactions up to it. Anyone can call `deposit` and `pruneExpired`, and no role's history lists those. They show anyway, as a balance the record doesn't explain or a request that stopped waiting, and the record says it's incomplete; their hashes can be given after the options to read them too.
+
+**For Article 12.** The EU AI Act's [Article 12](https://artificialintelligenceact.eu/article/12/) asks high-risk AI systems to log events automatically over their lifetime, so their working can be traced. Its paragraph 3 lists, for one class of systems, the period of each use, the reference database the input was checked against, the input, and the people who verified the results. The record maps onto those as:
+
+| Article 12(3) | In the record |
+| --- | --- |
+| period of each use | the block and its time, for every request and every event |
+| reference database | the registry the guard checked (`Initialized` and `RegistrySet`) and the payee's agent id in it |
+| input data | the agent's own `pay` parameter, read from the chain: payee, account, amount, reference, expiry |
+| persons verifying the results | the approver's account on every approval and rejection, and the owner's on every change of rules |
+
+This is record keeping in that style, not a claim that the guard or its agent is a high-risk system under the Act.
+
+**What it doesn't show.** Only what the guard logged. A payment the facilitator or the seller refused before the guard saw it (night 11's refused claims, a buyer without a badge) is in their logs, not in the guard's record. Our node is trusted, as by every other tool here.
+
 ## On testnet
 
 The demo world has been on testnet since 25 Nov ([`testnet.json`](testnet.json): the accounts, the module, the guard, the seller's registry entry and every transaction that made them).
@@ -390,7 +428,9 @@ tools/clean scripts/ccd-test.sh --offline --locked
 - `checkBadge` accepts only the badge as an extension. The badge page says verifiers also accept older cards with a top-level `concordium` object; we refuse those, since the page gives no shape for them.
 - A card with a key twice is read as `JSON.parse` reads it (the last one wins), and another parser may read the first. Every field the check relies on is compared with the chain, so a duplicate can't make it accept a claim the chain doesn't back.
 - A card names the guard's agent account, so it goes stale when the owner changes the agent: the guard claim then fails, and the owner writes and anchors a new card.
-- The record export, which must group addresses by account, since summaries keep aliases.
+- The record doesn't say who a payee is beyond its agent id and account. The registry entry's name can change, so `csg-approve` shows it at approval time; the record could add the entry as it was at each payment's block.
+- The record reads the guard alone. NEAR's guard logs the same kinds of events, and one record across both chains is a later step.
+- If the guard is ever called from inside another call to it, the record would give the inner call the outer one's earlier events. The guard calls only the registry, read-only, so it can't happen today.
 - The facilitator has no limit per caller: a flood of forged `/sponsor` requests costs our node up to three calls each (chain time, the dry run, the agent's keys), with 8 in flight at most. Caching the agent's keys would make a forged request cost one.
 - The hourly sponsorship budget is in energy (250,000 NRG, about 2,060 CCD at testnet's price). A leaked agent key can spend that much of the sponsor's CCD each hour on refused requests; on mainnet the budget should be set from the price.
 - If the deploy stops between a send and its save (a crash while waiting for finality), the next run creates a second guard or a second registry entry (the seller's or the buyer's). The first is left unused; it costs test CCD only.

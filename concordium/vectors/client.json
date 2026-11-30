@@ -229,6 +229,149 @@
           }
         }
       }
+    },
+    {
+      "case": "Deposited, from a contract",
+      "entrypoint": "event",
+      "hex": "0501000100000000000001000000000000000201000000000000",
+      "json": {
+        "Deposited": {
+          "amount": "258",
+          "from": {
+            "Contract": [
+              {
+                "index": 256,
+                "subindex": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "case": "Withdrawn",
+      "entrypoint": "event",
+      "hex": "062222222222222222222222222222222222222222222222222222222222222222ffffffffffffffff",
+      "json": {
+        "Withdrawn": {
+          "amount": "18446744073709551615",
+          "to": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA"
+        }
+      }
+    },
+    {
+      "case": "PolicySet",
+      "entrypoint": "event",
+      "hex": "07c1c62d0000000000809798000000000080841e0000000000",
+      "json": {
+        "PolicySet": {
+          "policy": {
+            "approval_above": "2000000",
+            "daily_max": "10000256",
+            "per_payment_max": "3000001"
+          }
+        }
+      }
+    },
+    {
+      "case": "PausedSet",
+      "entrypoint": "event",
+      "hex": "0801",
+      "json": {
+        "PausedSet": {
+          "paused": true
+        }
+      }
+    },
+    {
+      "case": "PausedSet, false",
+      "entrypoint": "event",
+      "hex": "0800",
+      "json": {
+        "PausedSet": {
+          "paused": false
+        }
+      }
+    },
+    {
+      "case": "AgentSet",
+      "entrypoint": "event",
+      "hex": "092222222222222222222222222222222222222222222222222222222222222222",
+      "json": {
+        "AgentSet": {
+          "agent": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA"
+        }
+      }
+    },
+    {
+      "case": "ApproverSet",
+      "entrypoint": "event",
+      "hex": "0a1111111111111111111111111111111111111111111111111111111111111111",
+      "json": {
+        "ApproverSet": {
+          "approver": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE"
+        }
+      }
+    },
+    {
+      "case": "RegistrySet",
+      "entrypoint": "event",
+      "hex": "0b02320000000000000201000000000000",
+      "json": {
+        "RegistrySet": {
+          "registry": {
+            "index": 12802,
+            "subindex": 258
+          }
+        }
+      }
+    },
+    {
+      "case": "Cancelled, agent changed",
+      "entrypoint": "event",
+      "hex": "0c010000000000200000",
+      "json": {
+        "Cancelled": {
+          "reason": {
+            "AgentChanged": []
+          },
+          "request_id": 9007199254740993
+        }
+      }
+    },
+    {
+      "case": "Cancelled, registry changed",
+      "entrypoint": "event",
+      "hex": "0c070000000000000001",
+      "json": {
+        "Cancelled": {
+          "reason": {
+            "RegistryChanged": []
+          },
+          "request_id": 7
+        }
+      }
+    },
+    {
+      "case": "Initialized",
+      "entrypoint": "event",
+      "hex": "0d11111111111111111111111111111111111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fffffffffffffffff010000000000000000e1f50500000000000e27070000000080f0fa0200000000",
+      "json": {
+        "Initialized": {
+          "agent": "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA",
+          "approver": "2wkH4kHMn2WPndf8CxmsoFkX93ouZMJUwTBFSZpDCeNeGWa7dj",
+          "owner": "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE",
+          "policy": {
+            "approval_above": "50000000",
+            "daily_max": "120000000",
+            "per_payment_max": "100000000"
+          },
+          "registry": {
+            "index": 18446744073709551615,
+            "subindex": 1
+          }
+        }
+      }
     }
   ],
   "parameters": [
