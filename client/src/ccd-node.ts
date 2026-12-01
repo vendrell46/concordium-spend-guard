@@ -44,7 +44,7 @@ import type {
 import { CONTRACT } from "./ccd-guard.ts";
 import type { ApproverNode } from "./ccd-approve.ts";
 import type { FacilitatorNode } from "./ccd-facilitator.ts";
-import { agentOfParameter } from "./ccd-registry.ts";
+import { type AgentEntry, AGENT_NOT_FOUND, agentOfParameter, parseAgentOf } from "./ccd-registry.ts";
 import { MAINNET, TESTNET } from "./ccd-x402.ts";
 import type { ItemStatus, SenderNode } from "./ccd-send.ts";
 import { transactionHash } from "./ccd-sign.ts";
@@ -338,6 +338,21 @@ export async function registryAgentOf(
     parameter: Parameter.fromBuffer(agentOfParameter(id)),
   });
   return invokedOf(result, registry, "agentOf", contract);
+}
+
+/** An agent's entry, read as the guard reads it: null when the registry
+ * says it isn't registered (testnet's `None`, or the spec's `AgentNotFound`).
+ * Throws when the registry can't be asked or answers in another shape. The
+ * seller reads a buyer's entry with it, and the `pay` tool its own. */
+export async function agentEntry(
+  client: Pick<ApproverGrpcLike, "getInstanceInfo" | "invokeContract">,
+  registry: GuardAddress,
+  id: bigint,
+): Promise<AgentEntry | null> {
+  const answer = await registryAgentOf(client, registry, id);
+  if (answer.kind === "ok") return parseAgentOf(answer.returnValue);
+  if (answer.kind === "reject" && answer.code === AGENT_NOT_FOUND) return null;
+  throw new Error(answer.kind === "reject" ? `the registry refused agentOf (code ${answer.code})` : answer.why);
 }
 
 /** The approver's node (csg-approve): the guard's views and dry runs, the

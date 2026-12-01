@@ -11,7 +11,7 @@ import type { AccountSigner } from "@concordium/web-sdk";
 import { CARD_MAX_BYTES } from "./ccd-card.ts";
 
 import { accountJson } from "./ccd-guard.ts";
-import { type GrpcLike, type GuardAddress, type SenderGrpcLike, chainOf, genesisHash, grpcGuardNode, grpcSenderNode } from "./ccd-node.ts";
+import { type ApproverGrpcLike, type GrpcLike, type GuardAddress, type SenderGrpcLike, agentEntry, chainOf, genesisHash, grpcGuardNode, grpcSenderNode } from "./ccd-node.ts";
 import { type CcdPayReport, ccdPay, checkAgent, guardConfig, parseCcdPayInput } from "./ccd-pay.ts";
 import { type Facilitator, type Handover, ccdSender } from "./ccd-send.ts";
 import { sameAccount } from "./ccd-sign.ts";
@@ -188,7 +188,7 @@ export function httpFacilitator(
 }
 
 export interface StartDeps {
-  client: GrpcLike & SenderGrpcLike;
+  client: GrpcLike & SenderGrpcLike & Pick<ApproverGrpcLike, "getInstanceInfo">;
   schema: Buffer;
   facilitator: Facilitator;
   /** For tests; the agent's key otherwise. */
@@ -252,5 +252,7 @@ export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promi
       network: `ccd:${genesis.slice(0, 32)}`,
       claim,
       buyer,
+      // Our entry, read as a seller reads it.
+      readEntry: (registry, id) => agentEntry(client, registry, id),
     });
 }

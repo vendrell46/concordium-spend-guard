@@ -1,5 +1,7 @@
 # Documentation
 
+These pages describe the NEAR guard this repository started from, [near-spend-guard](https://github.com/vendrell46/near-spend-guard). The Concordium guard, its tools and their commands are in [concordium/README.md](../concordium/README.md).
+
 | Page | What it covers |
 | --- | --- |
 | [How it works](how-it-works.md) | The request flow, the rolling window, reservations, pending approvals, the payload hash, expiry, outcomes and events |

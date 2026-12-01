@@ -37,6 +37,7 @@ import { grpcSenderNode } from "../src/ccd-node.ts";
 import { eventType } from "../src/ccd-pay.ts";
 import { memoryStore, settlePayment, verifyPayment } from "../src/ccd-settle.ts";
 import { TESTNET, challengeReference } from "../src/ccd-x402.ts";
+import { TESTNET_CIS8, cardBytes, cardHash } from "../src/ccd-card.ts";
 
 const ALICE = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
 const BOB = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
@@ -251,7 +252,53 @@ function agentSigner() {
 /** A node over the SDK's answer shapes: the vectors' `view` (agent BOB,
  * owner ALICE), BOB's balance, and a transaction that finalizes with
  * `events` on the second look. */
-function client(over: { genesis?: string; balance?: bigint; events?: string[] } = {}) {
+/** Our buyer's card in this test's world: agent 1552 in testnet's
+ * registry, owned by the guard's owner (ALICE), paying through guard <1,7>
+ * as its agent (BOB). */
+const CARD = cardBytes({
+  network: TESTNET,
+  registry: { index: 12802n, subindex: 0n },
+  cis8: TESTNET_CIS8,
+  agentId: 1552n,
+  owner: ALICE,
+  guard: { index: 1n, subindex: 7n },
+  agentAccount: BOB,
+  name: "test buyer",
+  description: "",
+  version: "1",
+});
+
+/** The registry's `agentOf` answer for agent 1552, anchoring `card`. */
+function entryBytes(card: Uint8Array, revoked = false): Buffer {
+  const u64 = (n: bigint) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(n);
+    return b;
+  };
+  const uri = Buffer.from("https://example.test/card.json");
+  const len = Buffer.alloc(4);
+  len.writeUInt32LE(uri.length);
+  const alice = Buffer.from(AccountAddress.fromBase58(ALICE).decodedAddress);
+  return Buffer.concat([
+    Buffer.from([1, 8]),
+    u64(1552n),
+    alice,
+    Buffer.from([1]),
+    len,
+    uri,
+    Buffer.from([1]),
+    Buffer.from(cardHash(card)),
+    Buffer.from([0]), // no external reference
+    Buffer.from([1]),
+    alice, // the wallet
+    Buffer.from([revoked ? 1 : 0]),
+    u64(1n),
+    Buffer.from([0, 0]), // no revocation time or reason
+    Buffer.alloc(4), // no metadata
+  ]);
+}
+
+function client(over: { genesis?: string; balance?: bigint; events?: string[]; entry?: Buffer } = {}) {
   const guardAddr = ContractAddress.create(1n, 7n);
   const calls: string[] = [];
   let looks = 0;
@@ -264,7 +311,12 @@ function client(over: { genesis?: string; balance?: bigint; events?: string[] } 
       },
       async invokeContract(ctx: { method: { toString(): string } }) {
         calls.push(`invoke ${ctx.method.toString()}`);
-        return { tag: "success", usedEnergy: Energy.create(1n), events: [], returnValue: ReturnValue.fromBuffer(viewBytes) } as never;
+        const answer = ctx.method.toString() === "CIS-8004.agentOf" ? (over.entry ?? Buffer.from([0])) : viewBytes;
+        return { tag: "success", usedEnergy: Energy.create(1n), events: [], returnValue: ReturnValue.fromBuffer(answer) } as never;
+      },
+      async getInstanceInfo(a: ContractAddress.Type) {
+        calls.push(`instance <${a.index},${a.subindex}>`);
+        return { name: { value: "init_CIS-8004" } } as never;
       },
       async getBlockInfo() {
         return { blockSlotTime: new Date(CHAIN_MS) } as never;
@@ -472,19 +524,32 @@ test("x402 end to end: the tool pays, and our facilitator verifies and settles i
     const other = { ...accepted, network: network === TESTNET ? "ccd:12121212121212121212121212121212" : TESTNET };
     await assert.rejects(run({ x402: { x402Version: 2, resource, accepts: [other] } }), /network/);
   }
-  // With a buyer card configured, a seller asking for a badge gets it.
+  // With a buyer card configured, a seller asking for a badge gets it, once
+  // our entry in the registry backs it.
   const dir = mkdtempSync(join(tmpdir(), "csg-card-"));
-  writeFileSync(join(dir, "card.json"), '{"card":1}');
+  writeFileSync(join(dir, "card.json"), CARD);
   const bResource = { url: "https://api.example.test/data" };
   const bAccepted = { scheme: "exact", network: TESTNET, amount: "1500000", asset: "CCD", payTo: BOB, maxTimeoutSeconds: 60, extra: { agentRegistry: "<12802,0>", agentTokenId: "5" } };
   const asks = { "concordium-buyer-badge": { info: { required: true, registry: "<12802,0>" }, schema: {} } };
+  const carding = client({ events: [paidWith(challengeReference(2, bResource, bAccepted))], entry: entryBytes(CARD) });
   const withCard = await startCcdPay(
     { ...settings, buyer: { agentTokenId: "1552", cardFile: join(dir, "card.json") } },
-    { client: client({ events: [paidWith(challengeReference(2, bResource, bAccepted))] }).client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() },
+    { client: carding.client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() },
   );
   const carded = await withCard({ x402: { x402Version: 2, resource: bResource, accepts: [bAccepted], extensions: asks } });
   const sent = JSON.parse(Buffer.from(/\nx402 PAYMENT-SIGNATURE ([A-Za-z0-9+/=]+)$/.exec(carded.text)![1], "base64").toString("utf8"));
-  assert.deepEqual(sent.extensions["concordium-buyer-badge"].info, { required: true, registry: "<12802,0>", agentTokenId: "1552", card: Buffer.from('{"card":1}').toString("base64") });
+  assert.deepEqual(sent.extensions["concordium-buyer-badge"].info, { required: true, registry: "<12802,0>", agentTokenId: "1552", card: Buffer.from(CARD).toString("base64") });
+  // Our entry was read from the registry the guard names, as a seller reads it.
+  assert.ok(carding.calls.includes("instance <12802,0>"), carding.calls.join("\n"));
+  assert.ok(carding.calls.includes("invoke CIS-8004.agentOf"), carding.calls.join("\n"));
+  // Revoked by the owner: the same challenge isn't paid.
+  const revoked = client({ entry: entryBytes(CARD, true) });
+  const run2 = await startCcdPay(
+    { ...settings, buyer: { agentTokenId: "1552", cardFile: join(dir, "card.json") } },
+    { client: revoked.client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() },
+  );
+  await assert.rejects(run2({ x402: { x402Version: 2, resource: bResource, accepts: [bAccepted], extensions: asks } }), /ours doesn't hold \(the entry is revoked\): nothing was paid/);
+  assert.ok(!revoked.calls.some((c) => c.startsWith("nonce")), "nothing signed");
   // Without one, the same challenge isn't paid.
   const bare = await startCcdPay(settings, { client: client().client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() });
   await assert.rejects(bare({ x402: { x402Version: 2, resource: bResource, accepts: [bAccepted], extensions: asks } }), /no Agent Card configured/);

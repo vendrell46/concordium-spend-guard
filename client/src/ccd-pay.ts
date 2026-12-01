@@ -20,7 +20,9 @@ import {
 } from "./ccd-guard.ts";
 import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
 import { plain, printable } from "./display.ts";
-import { type BuyerIdentity, type ClaimSignature, claimMessage, echoExtensions, paymentHeader, requestFromChallenge, TESTNET } from "./ccd-x402.ts";
+import { type BuyerIdentity, type ClaimSignature, buyerAsk, claimMessage, echoExtensions, paymentHeader, registryJson, requestFromChallenge, TESTNET } from "./ccd-x402.ts";
+import { checkBadge, guardClaimMismatch } from "./ccd-card.ts";
+import type { AgentEntry } from "./ccd-registry.ts";
 
 import {
   deserializeTypeValue,
@@ -552,6 +554,49 @@ export function directRequest(input: DirectInput, nowMs: number): PayRequest {
   };
 }
 
+/** Reads an agent's entry from a registry (`agentEntry` in ccd-node.ts). */
+export type EntryReader = (registry: GuardAddress, id: bigint) => Promise<AgentEntry | null>;
+
+/** What stops our own badge from holding where a seller will check it, or
+ * nothing. A seller that asks for a badge checks it after the payment and
+ * refuses the resource when it fails (ccd-seller.ts), so the tool runs the
+ * same check first: our entry in the guard's registry is `Active` and its
+ * `metadata_hash` is our card's; the card registers this agent there; and
+ * the card's guard is this guard, whose owner owns the entry and whose agent
+ * is the account the card names. Read fresh for every payment, since the
+ * owner may have revoked the entry or changed the agent since the last.
+ * The problems may quote the seller and the card: escape them to show them. */
+export async function ownBadgeProblems(
+  buyer: BuyerIdentity,
+  askedRegistry: unknown,
+  readEntry: EntryReader,
+  network: string,
+  guard: GuardAddress,
+  config: GuardConfig,
+): Promise<string[]> {
+  const registry = registryJson(config.registry);
+  if (askedRegistry !== registry) {
+    return [
+      typeof askedRegistry === "string"
+        ? `the seller checks badges in ${askedRegistry}, and ours is in ${registry}`
+        : `the seller names no registry for badges, and ours is in ${registry}`,
+    ];
+  }
+  const agent = BigInt(buyer.agentTokenId);
+  let entry: AgentEntry | null;
+  try {
+    entry = await readEntry(config.registry, agent);
+  } catch (e) {
+    return [`our entry couldn't be read: ${(e as Error).message}`];
+  }
+  const { problems, badge } = checkBadge(entry, buyer.card, { network, registry: config.registry, agentId: agent });
+  if (badge === null) {
+    return problems;
+  }
+  const mismatch = guardClaimMismatch(badge, entry!, network, guard, config);
+  return mismatch === null ? [] : [mismatch];
+}
+
 /** Asks the guard for one payment. Throws, before anything is sent, on
  * input the guard would refuse to read; everything after sending comes back
  * as a report, because by then the payment may have happened. */
@@ -572,9 +617,12 @@ export async function ccdPay(
     claim?: (message: string) => Promise<ClaimSignature>;
     /** Our agent's badge, for a seller that asks for one. */
     buyer?: BuyerIdentity | null;
+    /** Reads our entry, to check our badge before a seller that asks for
+     * one is paid. Needed with `buyer`. */
+    readEntry?: EntryReader;
   },
 ): Promise<CcdPayReport> {
-  const { guard, node, schema, sender, sponsor, network, claim, buyer = null } = deps;
+  const { guard, node, schema, sender, sponsor, network, claim, buyer = null, readEntry } = deps;
   // Chain time, not this machine's: the guard checks expiry against it.
   const now = await node.chainTimeMs();
   let request: PayRequest;
@@ -589,7 +637,24 @@ export async function ccdPay(
     const from = requestFromChallenge(input.x402, config.registry, now, sponsor, network);
     // Before anything is paid: a seller that wants a badge we can't show
     // would take the payment and refuse the resource.
-    const extensions = echoExtensions((input.x402 as Record<string, unknown>).extensions, buyer);
+    const asked = (input.x402 as Record<string, unknown>).extensions;
+    let extensions = echoExtensions(asked, buyer);
+    const ask = buyerAsk(asked);
+    if (buyer !== null && ask !== null) {
+      if (readEntry === undefined) {
+        throw new Error("this tool can't read the registry, so it can't check its own badge");
+      }
+      const problems = await ownBadgeProblems(buyer, ask.registry, readEntry, network ?? TESTNET, guard, config);
+      if (problems.length > 0) {
+        if (ask.required) {
+          throw new Error(
+            `the seller sells only to agents with a badge, and ours doesn't hold (${problems.map(plain).join("; ")}): nothing was paid`,
+          );
+        }
+        // Asked for, not required: no badge rather than one that fails.
+        extensions = echoExtensions(asked, null);
+      }
+    }
     x402 = { resource: from.resource, accepted: from.accepted, extensions };
     request = from.request;
     reference = from.reference;

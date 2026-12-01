@@ -1,188 +1,121 @@
 # concordium-spend-guard
 
-**Work in progress for the [Concordium Trusted Agents Hackathon](https://www.encodeclub.com/programmes/concordium-trusted-agents-hackathon) (19 Nov to 9 Dec 2026).** This repository began as a copy of near-spend-guard at `9178176`, the commit judged at NEAR HACKATHON. Everything after that commit is Concordium work: the contracts are in [concordium/](concordium/README.md). The rest of this README still describes the NEAR guard, and will be rewritten for Concordium.
+A spending guard for AI agents on Concordium. The agent's CCD sits in a contract that pays only under its owner's caps, only to agents the Agent Registry lists as active, and only at the wallet the registry holds for them. Above a threshold, a person approves the exact payment. x402 payments go through it, and every decision is on chain as an event.
 
----
-
-# near-spend-guard
-
-An on-chain spending guard for AI agents on NEAR: caps that hold under parallel requests, and approvals that cover one exact payment.
-
-Demo video: [the post on X](https://x.com/TheBlockChainer/status/2121330357350142457)
-
-Testnet only. Built at NEAR HACKATHON, 1–14 Nov 2026.
+Built for the [Concordium Trusted Agents Hackathon](https://www.encodeclub.com/programmes/concordium-trusted-agents-hackathon), 19 Nov to 9 Dec 2026. Testnet only.
 
 ## The problem
 
-AI agents are starting to pay for things on their own: API calls, data, compute. To pay, an agent needs a key. On NEAR that key is one of two kinds. A function-call key can't attach a deposit, so the agent can't pay at all. A full-access key can spend everything the account holds. There is nothing in between: no key that says "up to 100 a day, and only to these accounts".
+An agent that pays needs a key, and a Concordium account key can send everything the account holds. There is no key limited to one entrypoint or to an amount. Protocol-Level Locks (protocol 11) aren't released yet, and a basic lock has a recipient list and an expiry but no per-payment or daily cap: Concordium says spending limits come later, through smart contracts.
+
+The other half is who gets paid. An agent can be talked into paying any address. The Agent Registry (CIS-8004) says which agents exist, whether they are active, and where their wallet is, but only if something checks it before the money moves.
 
 ## What it is
 
-near-spend-guard is a contract that holds the agent's money and enforces its budget, for native NEAR and NEP-141 tokens:
-
-- a cap per payment,
-- a rolling daily cap,
-- a receiver allowlist,
-- a kill switch.
-
-A payment above the approval threshold, or one that would go over the daily cap, waits for a human. The human approves the exact payment, not a request number: the approval carries the full payload, and their screen shows its receiver, amount and hash. The agent's own key can call `request_payment` on the guard and nothing else.
-
 ```
-Human: owner and approver (full-access key)
-   │  policy · approve(full payload) with 1 yocto · pause · reject · withdraw
-   ▼
-guard contract  ── holds NEAR and NEP-141 balances
-   ▲  request_payment(token, receiver_id, amount, msg?, expires_at)
-   │  function-call key, no deposit, request_payment only
-Agent account (no contract)
+Owner (the accountable human)          Approver
+  │ init · setPolicy · setPaused          │ approve(full payload) · reject
+  │ setAgent · setApprover · withdraw     │   csg-approve: shows the payee as the registry has it
+  ▼                                       ▼
+guard contract <13159,0> ── holds CCD ── agentOf(payee) ──▶ CIS-8004 Agent Registry <12802,0>
+  ▲  pay(payee_agent, pay_to, amount, reference, expires_at)
+  │  a sponsored transaction: our facilitator pays the fee
+csg-facilitator ── co-signs and submits; x402 /verify and /settle for sellers
+  ▲
+csg-pay-mcp: one MCP tool, `pay` ── the agent's key, an account holding no CCD
 ```
 
-The guard is a Rust contract, [`contracts/guard`](contracts/guard/src/lib.rs). A small TypeScript client gives an agent one MCP tool, `pay`, and gives the human approver `nsg-approve`.
+- **The guard** ([`concordium/guard`](concordium/guard/src/lib.rs), Rust, `concordium-std`) holds the agent's CCD. The agent can call `pay` and nothing else that moves money. Each request is refused, held for a person, or paid, and logs exactly one event saying which.
+  - **The owner's rules:** a cap per payment, a daily cap over a rolling window, an approval threshold, and a pause.
+  - **The registry, inside the payment:** the guard calls `agentOf` on the registry its owner named and pays only an `Active` agent, at exactly its `agent_wallet`. An unknown agent, a revoked one, one without a wallet, and any other `pay_to` are refused.
+  - **Approvals of one exact payment:** `approve` carries the full payload back, and the guard compares it field by field with what the agent asked. It asks the registry again first, since the payee may have been revoked, or its wallet changed, while the payment waited.
+- **`csg-pay-mcp`** gives any MCP host one tool, `pay`. It takes a payment field by field or an x402 `402` challenge as received, and answers paid, refused, pending (with the hash the approver will see), rejected, or unknown with the transaction to check. Its account holds no CCD and the guard's agent is that account exactly, or it doesn't start.
+- **`csg-facilitator`** sponsors the agent's transactions, so the agent's key never holds money: it co-signs only the guard's `pay` from the guard's agent, after a dry run. For sellers it serves x402's `/verify` and `/settle`, reading the payment from the chain.
+- **`csg-approve`** is the approver's tool. It reads the held payment from the guard, not from anything the agent printed, shows who the payee is as the registry has it, dry-runs the approval and signs only after the person types the request number back.
+- **`csg-seller`** is the demo's resource server: it sells a report as agent 1491, through x402, to buyers that show a badge the chain backs.
+- **`csg-record`** writes the guard's record from the chain, with checks that it is complete.
 
-## The demo
-
-The agent's side is one MCP tool, `pay`, served by `nsg-pay-mcp`. Any MCP host can call it. On testnet, Claude Code ran with `pay` as its only tool (no shell, files or web) and paid a 5 TST invoice; the transaction is [below](#on-testnet).
-
-The demo video's scene is `scripts/demo-scene.sh 3`: a client that makes the same MCP calls a host makes, without a model, against the testnet guard.
-
-- 5 TST to the API provider is within the limits: `paid`.
-- 500 TST to mallory, who is not on the allowlist: `refused (receiver_not_allowed)`. Nothing is sent or reserved.
-- 60 TST is above the approval threshold of 40: `pending`. It waits for a human.
-
-The approver runs `nsg-approve <id>`. It reads the request from the guard, not from anything the agent printed, and starts near CLI, which shows the unsigned transaction in full. The approver signs, and the guard pays. The run in the video is requests 17 to 19 in the [testnet table](#on-testnet). Each scene is one command, and the same flow runs on a local node with no testnet: [docs/demo.md](docs/demo.md).
-
-## Why the limits hold
-
-Naive limits fail in two ways. Both are shown in sandbox tests against a naive guard, [`contracts/naive-guard`](contracts/naive-guard/src/lib.rs): the same policy, allowlist and approval deposit, different in exactly the two places its header names, and not for use.
-
-- **`race`.** Ten payments of 25 TST are sent in parallel against a daily cap of 100. The naive guard counts a payment only when it settles, so every request that lands before the first settlement reads the same total: in the CI run below, 250 TST left. near-spend-guard counts each payment in the receipt that sends it. Exactly 100 TST leave, and the other 6 payments wait for a human.
-- **`price_swap`.** The human agreed to pay 50 TST. The request the agent filed says 190. The naive guard's approval takes a request number, so it pays 190. Ours takes the full payload and compares it field by field with the stored one. The human's 50 doesn't match, so it refuses ("payload does not match request 1"), and nothing moves.
-
-The three demo tests, as CI printed them on 11 Nov for commit `81295fd` ([run 42947234082](https://github.com/vendrell46/near-spend-guard/actions/runs/42947234082), step "Demo verdict lines"). A local run on 12 Nov printed the same lines apart from the hash:
-
-```
-race: daily cap 100 TST, 10 payments of 25 TST sent in parallel
-naive guard        250 TST left (cap 100)
-near-spend-guard   100 TST left, 6 waiting for a human (daily_cap)
-
-price_swap: the human agreed to 50 TST; the filed request says 190 TST
-naive guard        approve(1): api received 190 TST
-near-spend-guard   approve(payload for 50): refused, payload does not match request 1; 0 TST moved
-
-approval_flow: an agent pays for an API through near-spend-guard
-pay 5 TST to api        paid (autonomous)
-pay 500 TST to mallory  refused (receiver_not_allowed)
-pay 60 TST to api       pending (above_threshold), request 3, hash 0e126a07...
-approve request 3       paid 60 TST (approved)
-```
-
-The naive guard's number depends on block timing and varies between runs; its test asserts only that it is above the cap. Ours asserts exactly 100 on every run. The held payment's hash covers its expiry, which is set from the node's clock, so it differs on every run too.
-
-## Why NEAR
-
-NEAR's own keys can't express a spending limit. A function-call key's allowance limits gas, not value, and nearcore rejects any function call that a function-call key signs with a deposit above zero (`DepositWithFunctionCall`). NEP-141 transfers need exactly 1 yoctoNEAR attached, so a function-call key can't move tokens at all, and a full-access key can do everything.
-
-What NEAR does give is a key that can call one method on one contract and nothing else. So the agent gets a function-call key on its own account that can call `request_payment` on the guard, the guard holds the funds, and the guard decides. The limit is enforced on chain, not promised by the agent's code.
-
-What it uses from NEAR:
-
-- **Function-call access keys.** The agent's only key is limited to `request_payment` on the guard. nearcore refuses any deposit signed with it, so the agent can ask but can't pay.
-- **Receipts and callbacks.** The reservation and the transfer go out from one receipt, and a `#[private]` callback settles it. Receipts on the guard run one after another, which is what keeps the caps exact under a burst.
-- **NEP-141 tokens.** `ft_transfer`, and `ft_transfer_call` with partial refunds; the guard attaches the 1 yoctoNEAR each one needs. The test token is built on `near-contract-standards`.
-- **Full-access keys and 1 yoctoNEAR on `approve`.** Only a full-access key can attach a deposit, so an approval is signed with the approver's own key, in near CLI or a wallet that shows the payload before signing.
-- **NEP-297 events.** Every request, approval, refusal, settlement and configuration change is an `EVENT_JSON` log, standard `near-spend-guard`.
-- **Storage staking.** The guard checks that it can still pay for its own storage before it reserves or sends anything, and refuses with `insufficient_balance` when it can't.
-- **Tooling.** near-sdk 5.30.0 for the contracts, near-workspaces 0.24.0 with nearcore's sandbox 2.14.0 for tests on a real node, cargo-near 0.22.0 for the deployed files, near-api-js 7.4.0 for the client, near CLI for the approver's signature, and testnet for the demo.
-
-## Who it's for
-
-- Teams whose agents pay for APIs, data or compute, and who want a hard limit on what a compromised or confused agent can spend.
-- Marketplaces where agents get hired and paid, such as NEAR's Agent Market.
-
-It ships as an MCP server, [`client/bin/nsg-pay-mcp.ts`](client/bin/nsg-pay-mcp.ts), so any agent that speaks MCP gets a `pay` tool with the guard behind it. The server holds only the agent's function-call key and refuses to start with a key that can do more. Its answers are plain text: `paid`, `refused` with the reason, `pending` with what the approver will see and the command they run, or `unknown` with the transaction hash when it can't tell. The tool's inputs and every answer are in [docs/agent-integration.md](docs/agent-integration.md).
-
-Run a real agent against it with no testnet, on a local node that stays up:
-
-```bash
-scripts/local-node.sh /tmp/nsg-local
-scripts/local-agent.sh /tmp/nsg-local "Pay the 5 TST invoice for 1,000 API calls: 5 TST to api.test.near, TST is the token at tst.test.near."
-```
-
-`scripts/local-agent.sh` runs Claude Code as the MCP host with `pay` as its only tool (no shell, files or web) and prints every tool call and answer.
-
-Next: an independent audit, then mainnet. Today it runs on testnet only, and the client refuses mainnet.
-
-## What it does, and what shows it
-
-- **Caps hold under parallel requests.** Ten payments of 25 TST sent at once against a daily cap of 100: exactly 100 leave without a human and the other six wait for one, on a real NEAR node. The same policy counting each payment only when it settles let 250 leave, in CI and locally (that number varies with block timing). (`race`, above.)
-- **A human approves one exact payment, not a request number.** `approve` carries the full payload, so the approver's wallet shows the receiver and the amount, and the guard compares it field by field with what the agent filed. If the request says 190 TST and the human approves the 50 they agreed to, the guard refuses and nothing moves. (`price_swap`.)
-- **The agent's key can only ask.** It is a function-call key for `request_payment` on the guard, which nearcore won't let attach a deposit or call anything else. The `pay` server refuses to start with a wider key, and `nsg-approve` reads the payment from the guard rather than from anything the agent prints. ([Threats](docs/security-model.md#threats-and-the-test-for-each).)
-- **Native NEAR and NEP-141 tokens**, `ft_transfer_call` with partial refunds included, and every request, approval and settlement as a NEP-297 event.
-- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 91 mutants against the guard's unit tests, 31 against the sandbox tests and 173 against the client's, every one caught.
-- **Running on testnet**, with the agent's transactions linked [below](#on-testnet).
-
-## Verify it in five minutes
-
-Setup: Rust through rustup (`rust-toolchain.toml` brings 1.97.0 and the `wasm32-unknown-unknown` target on first use) and a C compiler, since near-sdk's unit-testing feature builds `aws-lc-sys`. The sandbox tests run on Linux x86_64 and Apple Silicon Macs, the systems nearcore publishes a sandbox binary for; anywhere else with Docker, `scripts/test-container.sh` runs the unit and sandbox tests in a pinned `rust:1.97.0` image. The client needs Node 22.22.2 or later and no build step. cargo-near is needed only to build the files deployed to testnet.
-
-| Do | See |
-| --- | --- |
-| `cargo test --workspace --exclude sandbox-tests` | `test result: ok. 109 passed` for the guard, 9 for the naive guard, 13 for the test token |
-| `scripts/test-sandbox.sh --test demo race -- --nocapture` | `near-spend-guard   100 TST left, 6 waiting for a human (daily_cap)`, and the naive guard above 100 |
-| `scripts/test-sandbox.sh --test demo price_swap -- --nocapture` | `refused, payload does not match request 1; 0 TST moved`, and the naive guard paying 190 |
-| `scripts/test-sandbox.sh --test demo approval_flow -- --nocapture` | the small payment `paid`, 500 to mallory `refused`, the large one `pending`, then `approve` and `paid` |
-| `scripts/test-sandbox.sh` | every sandbox test, including the sandbox tests named in the [threats table](docs/security-model.md#threats-and-the-test-for-each) |
-| `scripts/test-client.sh` | the client's own tests (`# pass 120`), the near-api-js sender's (`# pass 9`), then `test result: ok. 5 passed`: `pay` and `nsg-approve` against the real contracts on a local node |
-| `python3 -I tools/mutate.py . tools/clean /tmp/nsg-mutants/unit` | `caught` for each weakened check, then `91 mutants; survived: none` (a few minutes; the sandbox and client runners are in [`tools/`](tools/README.md)) |
-| [CI](https://github.com/vendrell46/near-spend-guard/actions/workflows/ci.yml) | all of the above but the mutation runners on Linux, with the demo's lines in the step "Demo verdict lines" |
-| [Testnet](#on-testnet) | the agent's payments, a refusal and a held payment, with their events |
-
-`scripts/test-sandbox.sh` builds the guard and the test token to wasm, downloads nearcore's sandbox 2.14.0 once and checks it against a pinned SHA-256, then runs `cargo test -p sandbox-tests`; arguments go to `cargo test`. After a first fetch, `--offline --locked` skips the network, for example `scripts/test-sandbox.sh --offline --locked --test demo race -- --nocapture`. A test stops if a wasm file is older than its contract's sources. [AGENTS.md](AGENTS.md) has every build and test command, and [docs/testing.md](docs/testing.md) describes each test level.
+Each of these, with every rule it follows, is in [concordium/README.md](concordium/README.md).
 
 ## On testnet
 
-The guard [`nsg2-guard.testnet`](https://testnet.nearblocks.io/address/nsg2-guard.testnet) runs the build of commit [`308f5cd`](https://github.com/vendrell46/near-spend-guard/commit/308f5cd). It holds TST, a test token of this repo (`tst.nsg2-demo.testnet`, 6 decimals), under the demo's policy: at most 200 TST per payment, a human above 40, and 100 a day without one. `api.nsg2-demo.testnet` is allowed; `mallory.nsg2-demo.testnet` is registered with the token but not allowed.
+The guard `<13159,0>` has run on testnet since 25 Nov ([module `74272289…8b9f`](concordium/README.md#on-testnet), the file the deployable tests ran on). Its policy: up to 1 CCD pays at once, up to 5 CCD waits for the owner, more is refused, and 20 CCD a day. The payee is the demo seller, agent 1491 in testnet's registry `<12802,0>`. The buyer is our own agent, 1552, registered by the owner with an Agent Card anchored by its hash.
 
-| Who | Asked | `pay` answered | Transaction |
-| --- | --- | --- | --- |
-| `scripts/demo-scene.sh 3` | 5 TST to `api` | `paid: 5 TST to api.nsg2-demo.testnet (request 1)` | [DtUSKS…](https://testnet.nearblocks.io/txns/DtUSKSfzQnbnSaq5R5gEbJ8gvQDUgVZJopKmdvcHUjjq) |
-| `scripts/demo-scene.sh 3` | 500 TST to `mallory` | `refused (receiver_not_allowed): nothing was sent or reserved (request 2)` | [BXNf86…](https://testnet.nearblocks.io/txns/BXNf86xp9J6wfBYjoHWzZ7xXZJZcJ8V7CzP2knHo3wuj) |
-| `scripts/demo-scene.sh 3` | 60 TST to `api` | `pending (above_threshold): request 3 waits for a human` | [8EdP8g…](https://testnet.nearblocks.io/txns/8EdP8g1o7Ju1wb3EbBW4oqKxEPPci2Zr35r7wBXALT9c) |
-| Claude Code, `pay` its only tool | "Pay the 5 TST invoice for 1,000 API calls: 5 TST to api.nsg2-demo.testnet, TST is the token at tst.nsg2-demo.testnet." | `paid: 5 TST to api.nsg2-demo.testnet (request 4)` | [2S2rf7…](https://testnet.nearblocks.io/txns/2S2rf7tHgVK5bXzfdEizUfVjBAMtTR8cMge52hsbnYK9) |
-| `scripts/demo-scene.sh 3` | 5 TST to `api` | `paid: 5 TST to api.nsg2-demo.testnet (request 17)` | [3rEaFw…](https://testnet.nearblocks.io/txns/3rEaFwYTqshW5DBqZ72Nx8uF6abypmKa38sZPjcYm16h) |
-| `scripts/demo-scene.sh 3` | 500 TST to `mallory` | `refused (receiver_not_allowed): nothing was sent or reserved (request 18)` | [E5MvV8…](https://testnet.nearblocks.io/txns/E5MvV8N1atf819YFb9sk43EDupJixSHBZoFBcBtbvCBT) |
-| `scripts/demo-scene.sh 3` | 60 TST to `api` | `pending (above_threshold): request 19 waits for a human` | [Hrzgoq…](https://testnet.nearblocks.io/txns/HrzgoqTScb36iMcKPmFs5H8KYSZBPBJmkQbdZ3bK9nED) |
-| The approver, `nsg-approve 19` then near CLI | approve request 19 with its full payload | the guard returned `{"status":"paid","request_id":"19","sent":"60000000"}` | [CDKUaW…](https://testnet.nearblocks.io/txns/CDKUaWgH2gWLR5WjAxf3mrecgwinXNJx1iezVpGEGdnz) |
+| | Outcome | Transaction |
+| --- | --- | --- |
+| 0.5 CCD to agent 1491 | paid on its own | [`a75a2a60…`](https://ccdexplorer.io/testnet/transaction/a75a2a606b19a3e12b955ac8f5a3d029a5e59953bb130193ba04ccfa45d29957) |
+| 10 CCD to agent 1491 | refused, `AbovePerPaymentMax` | [`ec2e51d6…`](https://ccdexplorer.io/testnet/transaction/ec2e51d613f7b4ff61c0b661440c4d399a032a5f2be610da21c2d52747d2ebd1) |
+| 0.2 CCD to agent 999999 | refused, `PayeeNotRegistered` | [`5f4d0f64…`](https://ccdexplorer.io/testnet/transaction/5f4d0f64e1174c53ee469ab587fa943f06f8d5f66e7c7e631a88f347734feba3) |
+| 0.2 CCD to agent 0, paid to our seller's address | refused, `PayToNotAgentWallet`: agent 0 is someone else's | [`ff1cb4ab…`](https://ccdexplorer.io/testnet/transaction/ff1cb4abdf1330ba7c21044e1b520e66bdd020ec761a34c2850d50087e7207c8) |
+| 3 CCD to agent 1491 | held for the owner, `AboveThreshold` | [`a82d8f3b…`](https://ccdexplorer.io/testnet/transaction/a82d8f3b5fd4a261d560ddd7c9ac791bbb2440a38111d3e7333fb094f08998d5) |
+| `csg-approve 5` | paid 3 CCD, after the registry was asked again | [`e8bca40b…`](https://ccdexplorer.io/testnet/transaction/e8bca40ba25f3df60760b30c80bd0bbf6b051fdf010c53a4b87153df3b3879ba) |
+| `csg-approve reject 6` | dropped, nothing paid | [`54cbcf0c…`](https://ccdexplorer.io/testnet/transaction/54cbcf0c2771202f4a75f7e4d081877c2ec46774a52c160535dc59cbb27e2e20) |
+| x402: buyer 1552 buys seller 1491's report | paid 1 CCD; the seller checked the buyer's badge, then settled once and delivered | [`95a1141a…`](https://ccdexplorer.io/testnet/transaction/95a1141a9f2356d983ebd2b6c6fb81eec2b3701df48036f3d0869f7d422a633b) |
 
-The code hash on chain, the events in each transaction, the held request in full, and what `nsg-approve` prepared for it are in [docs/demo.md](docs/demo.md#on-testnet). To put a world of your own on testnet: `scripts/build-deployable.sh`, `scripts/test-deployable.sh`, then `scripts/deploy-testnet.sh <prefix>` ([docs/deploy.md](docs/deploy.md)).
+The agent paid no fees: every `pay` was sponsored. A paying `pay` uses about 2,140 NRG, about 17.7 test CCD of the sponsor's.
 
-## Documentation
+**The record.** [`concordium/record/testnet.md`](concordium/record/testnet.md) is the guard's whole history as `csg-record` read it on 30 Nov, through block 51,473,529: 9 requests and 14 events, each with its transaction, block, time and sender. It is **complete**: every transaction its roles sent is accounted for by their nonces, request ids run from 0 to 8 with each decided once, what waits is the guard's queue, 50 CCD in less 6.5 CCD paid is the 43.5 CCD the guard holds, and the rules the events leave are the guard's. The same file maps the record onto Article 12(3) of the EU AI Act (period of use, reference database, input, the people who verified), as record keeping in that style.
 
-- [How it works](docs/how-it-works.md): the request flow, reservations, the rolling window, pending approvals, the payload hash, expiry, outcomes and events.
-- [Security model](docs/security-model.md): what is enforced on chain and off chain, trust assumptions, owner powers, the threats table with the tests for each, limitations, the self-audit.
-- [Agent integration](docs/agent-integration.md): the `pay` MCP server, its inputs and answers, the agent's key, and `nsg-approve`.
-- [Testing](docs/testing.md): every test level, how to run it and what it prints.
-- [Demo](docs/demo.md): each demo scene as a command, in the sandbox and on testnet, with its output.
-- [Deploy](docs/deploy.md): building the deployed files and putting a demo world on testnet.
+## Why the limits hold
+
+- **The guard refuses before the money moves.** The caps, the registry and the approval are checked inside the transaction that pays, by the contract that holds the CCD. Nothing the agent's process does can skip them.
+- **The agent's key can only ask.** Its account holds no CCD, and `csg-pay-mcp` refuses to start if it does. Every other entrypoint that moves money or changes a rule is the owner's or the approver's (anyone may deposit, or prune requests past their expiry), and an agent key that leaks is replaced with one `setAgent`.
+- **It pays the registry's wallet, not an address the agent was given.** A payment names an agent id, and `pay_to` must be exactly that agent's wallet, read in the same transaction. Checking status as well as the wallet matters: CIS-8004's `revoke` leaves the wallet set.
+- **A person approves one exact payment.** The approval carries the full payload, and its hash is the one the agent's tool printed when the guard held it. If anything differs, the guard refuses (`PayloadMismatch`).
+- **Only the agent can claim its x402 payment.** A guarded payment is final before the seller sees it, so its hash is public. The x402 payload carries the agent's signature over the hash as well, so someone watching the chain can't settle it first.
+- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 80 mutants of the guard and 814 of the Concordium client, each caught when it was last run.
+
+## Who it's for
+
+- Teams whose agents pay for APIs, data or compute on Concordium, and who want a hard limit on what a compromised or confused agent can spend, and on whom it can pay.
+- Sellers of x402 resources who want to know the buyer is an accountable agent: a verified human owns its registry entry, and it pays through a guard that human owns.
+
+The agent's side is an MCP server, so any MCP host can use it. The tool's inputs and answers are in [concordium/README.md](concordium/README.md#the-pay-tool-on-concordium).
+
+## Verify it
+
+Setup: Rust through rustup (`rust-toolchain.toml` brings the toolchain and the `wasm32v1-none` target) and Node 22.22.2 or later. The client has no build step.
+
+| Do | See |
+| --- | --- |
+| `cd concordium && ../tools/clean cargo +stable fetch && cd ..` then `tools/clean scripts/ccd-test.sh --offline --locked` | `test result: ok. 45 passed` for the guard (both contracts deployed on `concordium-smart-contract-testing`'s chain), `8 passed` for the schema, `4 passed` for the registry's answers |
+| `(cd client && npm ci --ignore-scripts && npm test)` | `pass 448` and `fail 0`: the tool, the facilitator, the approver, the seller and the record, against mocks of the node built from the guard's own vectors and testnet's answers |
+| `CSG_NODE=grpc.testnet.concordium.com:20000 CSG_GUARD="<13159,0>" node client/bin/csg-record.ts --md` | the testnet guard's record, read now, ending in `**Complete:** every check below passed.`; no key needed |
+| `python3 -I tools/mutate_ccd.py . tools/clean <backup dir>` | `caught` for each weakened check in the guard, then `80 mutants; survived: none` |
+| `scripts/ccd-deployable.sh` | the guard built as deployed (cargo-concordium 5, schema embedded, no local paths), and its whole suite run again on that file |
+
+Every command and what each test level covers are in [concordium/README.md](concordium/README.md#running-the-tests). Third-party tools (cargo-concordium) and dependencies belong in a directory of their own, run without keys in the environment.
+
+To put a world of your own on testnet: `node client/deploy/ccd-testnet.ts <module.wasm.v1> <dir>`, with the module a passing `scripts/ccd-deployable.sh` wrote and four test accounts' keys in `<dir>` (only the owner's and the seller's are read; [the steps](concordium/README.md#on-testnet)).
+
+## Path to production
+
+This is a first version; it is refined before submission.
+
+- **An independent audit, then mainnet.** The guard is about 1,000 lines of Rust with no `upgrade` entrypoint, so a deployed guard's rules can't change under its owner. Mainnet needs a module anyone can rebuild (cargo-concordium's verifiable build), and an owner and approver whose keys aren't on the machine the agent runs on.
+- **Protocol-Level Locks.** When protocol 11 ships, a lock keeps PLT funds in the owner's account with a recipient list and an expiry, and Concordium plans spending limits as Enhanced Locks through smart contracts. The guard's caps, registry check and payload-bound approvals are that layer for CCD today. How a lock grants a contract the right to move funds isn't published yet, so moving the guard onto a lock is a question for when it is.
+- **x402.** x402's `exact` scheme for Concordium accepts only a transfer from an account (a plain CCD transfer, or a token update for a PLT), so a payment from a contract needs our facilitator today. After the hackathon we propose a contract payer for `exact` on Concordium upstream. A buyer proof bound to the paying account, as proposed in x402 [#4182](https://github.com/x402-foundation/x402/issues/4182), can't be met by a guarded payment as written, since the CCD leaves a contract; our buyer badge binds the agent to the guard instead.
+- **What isn't done yet** is listed in [concordium/README.md](concordium/README.md#not-done-yet): the claim for an x402 payment a person approved, the seller's own Agent Card, and a facilitator limit per caller among them.
 
 ## Limitations
 
-The main ones, all of them in [docs/security-model.md](docs/security-model.md#limitations-and-owner-powers):
+- **No independent audit yet.** Testnet only: every tool that signs refuses mainnet.
+- **The owner is trusted.** The owner can withdraw everything, change the policy, the agent, the approver and the registry. `setRegistry` and `setAgent` cancel what is waiting.
+- **The registry is trusted, and read with suspicion.** It is the one the owner names. The guard pays only on an answer it can read exactly, so a registry upgrade that changes the answer's layout stops payments rather than misdirecting them.
+- **The guard checks the payee's wallet and status, not its name.** `csg-approve` shows the name and re-reads it after the person answers, which leaves the seconds before the transaction runs.
+- **Our facilitator is in the path of every guarded payment.** It can refuse to sponsor, but it can't change what the agent signed. Its hourly budget bounds what a leaked agent key can spend of the sponsor's CCD on fees.
+- **An agent can still spend within its policy.** The guard bounds what a compromised agent can move, and to whom; it doesn't make every allowed payment a good one.
 
-- **No independent audit yet.** Testnet only.
-- **Caps are per token.** A cap across tokens in one currency would need an oracle.
-- **The owner is trusted.** The owner can withdraw everything, change any policy, reset a token's window by removing and re-adding it, and replace the agent. In production the guard account's own full-access key must be deleted after deployment; the testnet demo keeps one.
-- **Approved payments sit outside `daily_max` by design.** They are bounded by `per_payment_max`.
-- **A configured token is trusted to behave as NEP-141.** Configure only tokens whose code you trust.
-- **`pay` isn't idempotent.** Two calls are two payments, bounded by the caps. After `unknown`, an agent must check the transaction before paying again; the answer says so.
-- **An agent can still spend within its policy.** The guard bounds what a compromised agent can move to allowed receivers; it doesn't make every allowed payment a good one.
+## Where this started
+
+This repository began on 19 Nov as a copy of [near-spend-guard](https://github.com/vendrell46/near-spend-guard) at `9178176`, the commit judged at NEAR HACKATHON (1–14 Nov), with its history, so everything after that commit is the Concordium work. The NEAR guard's code is still here (`contracts/`, `sandbox-tests/`, the `nsg-*` tools and [docs/](docs/README.md)), and its README is near-spend-guard's own. Concordium kept its ideas: one `pay` tool, approvals bound to the payload, events for every decision, and mutation tests. The registry check, x402, sponsorship, the badge and the record are new.
 
 ## Libraries, templates and AI use
 
-- **Libraries.** `near-sdk` 5.30.0 is the only dependency of the guard and the naive guard. The test token adds `near-contract-standards` 5.30.0 for NEP-141. The sandbox tests use `near-workspaces` 0.24.0, `tokio`, `serde_json` and `anyhow`. The client's only npm dependency is `near-api-js` 7.4.0; in `client/src` only `near.ts` loads it, and the testnet scripts in `client/deploy` use it too. Its MCP server is plain JSON-RPC over stdio, with no MCP SDK.
-- **Templates.** None. The crates and manifests were written by hand, not generated with `cargo near new`.
-- **AI-generated code.** The code, tests and documentation were written with an AI coding agent (Claude Code), working from a design and an interface spec that the author approved before the build started.
-- **When.** All of it during NEAR HACKATHON; the first commit is from 1 Nov 2026.
+- **Libraries.** The guard and the test registry use `concordium-std` 11.0.0; their tests use `concordium-smart-contract-testing` 5.0.0. The client's one Concordium dependency is `@concordium/web-sdk` 12.0.2; its MCP server is plain JSON-RPC over stdio, with no MCP SDK. cargo-concordium 5 builds the deployed module.
+- **Templates.** None. The crates and the client were written by hand, not generated.
+- **AI-generated code.** The code, tests and documentation were written by an AI coding agent (Claude Code) on the author's behalf, from a plan the author approved before the build window opened.
+- **When.** Everything after `9178176` was written in the hackathon's build window, from 19 Nov 2026.
 
 ## Licence
 

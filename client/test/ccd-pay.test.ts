@@ -29,6 +29,9 @@ import { serve } from "../src/mcp.ts";
 import { AccountAddress } from "@concordium/web-sdk";
 
 import { BUYER_EXTENSION, TESTNET, challengeReference, claimMessage } from "../src/ccd-x402.ts";
+import { TESTNET_CIS8, cardBytes, cardHash } from "../src/ccd-card.ts";
+import type { AgentEntry } from "../src/ccd-registry.ts";
+import type { GuardAddress } from "../src/ccd-node.ts";
 
 const ALICE = "35G83kEaPTNk9DkdkbXtGyRiBvZpxAbqgYSzdLMfJLkKwHU7TE";
 const BOB = "3Cn4s3SJMEXMTroMva4pEM5WGER1CVKtj1nk6ypKwg7AJV6JqA";
@@ -597,14 +600,65 @@ test("x402: without a claim signer nothing is paid; a claim that fails after pay
   assert.deepEqual(claims, []);
 });
 
+const REGISTRY = { index: 12802n, subindex: 0n };
+
+/** Our buyer's card for the vectors' typical guard: owned by its owner
+ * (ALICE), paying through GUARD as its agent (BOB). */
+function ourCard(over: { network?: string; guard?: GuardAddress; agentAccount?: string; owner?: string } = {}) {
+  return cardBytes({
+    network: over.network ?? TESTNET,
+    registry: REGISTRY,
+    cis8: TESTNET_CIS8,
+    agentId: 1552n,
+    owner: over.owner ?? ALICE,
+    guard: over.guard ?? GUARD,
+    agentAccount: over.agentAccount ?? BOB,
+    name: "test buyer",
+    description: "",
+    version: "1",
+  });
+}
+
+/** Our entry, anchoring `card`. */
+function ourEntry(card: Uint8Array, over: Partial<AgentEntry> = {}): AgentEntry {
+  return {
+    tokenId: 1552n,
+    owner: ALICE,
+    agentUri: "https://example.test/card.json",
+    metadataHash: cardHash(card),
+    externalKey: null,
+    wallet: ALICE,
+    status: "Active",
+    registeredAtMs: 1n,
+    revokedAtMs: null,
+    revocationReason: null,
+    metadata: [],
+    ...over,
+  };
+}
+
+/** A registry that answers `answer` and records what it was asked. */
+function reader(answer: AgentEntry | null | Error) {
+  const asked: string[] = [];
+  return {
+    asked,
+    readEntry: async (registry: GuardAddress, id: bigint) => {
+      asked.push(`<${registry.index},${registry.subindex}> ${id}`);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  };
+}
+
 test("x402: a seller's buyer-badge extension is echoed with our badge, or refused before paying when we have none", async () => {
   const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
-  const card = new TextEncoder().encode('{"a":1}');
+  const card = ourCard();
   const buyer = { agentTokenId: "1552", card };
+  const { readEntry } = reader(ourEntry(card));
   const ask = { info: { required: true, registry: "<12802,0>" }, schema: { type: "object" } };
   const other = { info: { x: 1 }, schema: {} };
   const c = { ...x402Challenge(), extensions: { [BUYER_EXTENSION]: ask, bazaar: other } };
-  const r = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [paidFor(c)], tx_hash: HASH }).sender, claim, buyer });
+  const r = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [paidFor(c)], tx_hash: HASH }).sender, claim, buyer, readEntry });
   assert.equal(r.status, "paid");
   assert.deepEqual(headerOf(r.text).extensions, {
     [BUYER_EXTENSION]: { info: { required: true, registry: "<12802,0>", agentTokenId: "1552", card: Buffer.from(card).toString("base64") }, schema: { type: "object" } },
@@ -622,7 +676,7 @@ test("x402: a seller's buyer-badge extension is echoed with our badge, or refuse
     const none = sender(new Error("must not be called"));
     const b = name === "no badge to show" ? null : buyer;
     await assert.rejects(
-      ccdPay({ x402: { ...x402Challenge(), extensions } }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, buyer: b }),
+      ccdPay({ x402: { ...x402Challenge(), extensions } }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, buyer: b, readEntry }),
       why,
       name,
     );
@@ -634,6 +688,82 @@ test("x402: a seller's buyer-badge extension is echoed with our badge, or refuse
   assert.deepEqual(headerOf(o.text).extensions, optional.extensions);
   // No extensions: none in the header.
   const plainChallenge = x402Challenge();
-  const p = await ccdPay({ x402: plainChallenge }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [paidFor(plainChallenge)], tx_hash: HASH }).sender, claim, buyer });
+  const noRead = reader(new Error("must not be read"));
+  const p = await ccdPay({ x402: plainChallenge }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [paidFor(plainChallenge)], tx_hash: HASH }).sender, claim, buyer, readEntry: noRead.readEntry });
   assert.equal("extensions" in headerOf(p.text), false);
+  // A challenge that doesn't ask for a badge doesn't read our entry.
+  assert.deepEqual(noRead.asked, []);
+});
+
+test("x402: our own badge is checked before a seller that asks for one is paid", async () => {
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const card = ourCard();
+  const buyer = { agentTokenId: "1552", card };
+  const ask = (info: Record<string, unknown> = {}) => ({
+    ...x402Challenge(),
+    extensions: { [BUYER_EXTENSION]: { info: { required: true, registry: "<12802,0>", ...info }, schema: {} } },
+  });
+  const paid = (c: ReturnType<typeof ask>) => sender({ kind: "final", events: [paidFor(c as never)], tx_hash: HASH }).sender;
+
+  // It holds: paid, and our entry was read from the guard's registry.
+  const good = reader(ourEntry(card));
+  const r = await ccdPay({ x402: ask() }, { guard: GUARD, node, schema, sponsor: ALICE, sender: paid(ask()), claim, buyer, readEntry: good.readEntry });
+  assert.equal(r.status, "paid", r.text);
+  assert.deepEqual(good.asked, ["<12802,0> 1552"]);
+
+  // Each way it can fail, when the badge is required: refused, nothing sent.
+  const other = "3LJ1gLe2K1fxnVr66YbkBijJLYGBSp3wmV8VadGzb1TzcXNtAV";
+  const fails: [string, { entry: AgentEntry | null | Error; card?: Uint8Array; info?: Record<string, unknown> }, RegExp][] = [
+    ["revoked", { entry: ourEntry(card, { status: "Revoked" }) }, /\(the entry is revoked\)/],
+    ["not registered", { entry: null }, /\(agent 1552 isn't registered\)/],
+    ["unreadable", { entry: new Error("node\ndown") }, /\(our entry couldn't be read: node\\ndown\)/],
+    ["card changed after anchoring", { entry: ourEntry(card), card: ourCard({ agentAccount: ALICE }) }, /the card's SHA-256 is [0-9a-f]{64}, the entry's metadata_hash/],
+    ["card names another guard", { entry: ourEntry(ourCard({ guard: { index: 1n, subindex: 8n } })), card: ourCard({ guard: { index: 1n, subindex: 8n } }) }, /the card names guard \\"ccd:[0-9a-f]{32}:1\.8\\", not ccd:[0-9a-f]{32}:1\.7/],
+    ["the agent changed", { entry: ourEntry(ourCard({ agentAccount: other })), card: ourCard({ agentAccount: other }) }, /the card names the account .*, the guard's agent is 3Cn4s3/],
+    ["entry owned by someone else", { entry: ourEntry(ourCard({ owner: other }), { owner: other }), card: ourCard({ owner: other }) }, /the guard's owner 35G83k.* isn't the entry's owner 3LJ1gL/],
+    ["another registry", { entry: ourEntry(card), info: { registry: "<99,0>" } }, /\(the seller checks badges in <99,0>, and ours is in <12802,0>\)/],
+    ["no registry named", { entry: ourEntry(card), info: { registry: undefined } }, /\(the seller names no registry for badges, and ours is in <12802,0>\)/],
+  ];
+  for (const [name, f, why] of fails) {
+    const none = sender(new Error("must not be called"));
+    const c = ask(f.info);
+    await assert.rejects(
+      ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, buyer: { ...buyer, card: f.card ?? card }, readEntry: reader(f.entry).readEntry }),
+      (e: Error) => {
+        assert.match(e.message, /^the seller sells only to agents with a badge, and ours doesn't hold \(.*\): nothing was paid$/, name);
+        assert.match(e.message, why, name);
+        return true;
+      },
+      name,
+    );
+    assert.deepEqual(none.sent, [], name);
+  }
+
+  // Asked for but not required: paid with no badge rather than a failing one.
+  const optional = ask({ required: false });
+  const o = await ccdPay({ x402: optional }, { guard: GUARD, node, schema, sponsor: ALICE, sender: paid(optional), claim, buyer, readEntry: reader(ourEntry(card, { status: "Revoked" })).readEntry });
+  assert.equal(o.status, "paid", o.text);
+  assert.deepEqual(headerOf(o.text).extensions, optional.extensions);
+  // And with a badge that holds, it's shown.
+  const shown = await ccdPay({ x402: optional }, { guard: GUARD, node, schema, sponsor: ALICE, sender: paid(optional), claim, buyer, readEntry: reader(ourEntry(card)).readEntry });
+  assert.equal((headerOf(shown.text).extensions as Record<string, { info: { card: string } }>)[BUYER_EXTENSION].info.card, Buffer.from(card).toString("base64"));
+
+  // Without a way to read the registry, a badge is never shown unchecked.
+  const none = sender(new Error("must not be called"));
+  await assert.rejects(
+    ccdPay({ x402: ask() }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, buyer }),
+    /can't read the registry, so it can't check its own badge/,
+  );
+  assert.deepEqual(none.sent, []);
+
+  // On a local chain the card must name that chain.
+  const LOCAL = "ccd:12121212121212121212121212121212";
+  const local = { ...x402Challenge({ network: LOCAL }), extensions: ask().extensions };
+  const localCard = ourCard({ network: LOCAL });
+  const l = await ccdPay({ x402: local }, { guard: GUARD, node, schema, sponsor: ALICE, network: LOCAL, sender: paid(local as never), claim, buyer: { ...buyer, card: localCard }, readEntry: reader(ourEntry(localCard)).readEntry });
+  assert.equal(l.status, "paid", l.text);
+  await assert.rejects(
+    ccdPay({ x402: local }, { guard: GUARD, node, schema, sponsor: ALICE, network: LOCAL, sender: none.sender, claim, buyer, readEntry: reader(ourEntry(card)).readEntry }),
+    /ours doesn't hold/,
+  );
 });

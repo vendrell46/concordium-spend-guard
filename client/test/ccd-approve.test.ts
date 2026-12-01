@@ -51,7 +51,8 @@ import {
   runApprover,
 } from "../src/ccd-approve.ts";
 import { encodeParameter, loadSchema, payloadHash } from "../src/ccd-guard.ts";
-import { type Invoked, grpcApproverNode, registryAgentOf } from "../src/ccd-node.ts";
+import { type Invoked, agentEntry, grpcApproverNode, registryAgentOf } from "../src/ccd-node.ts";
+import { ReturnValue as ReturnValueOf } from "@concordium/web-sdk";
 import { decisionOf, decodeEvent, eventType, heldRequest } from "../src/ccd-pay.ts";
 import { parseAgentOf } from "../src/ccd-registry.ts";
 import type { ItemStatus } from "../src/ccd-send.ts";
@@ -1002,6 +1003,16 @@ test("the gRPC adapter asks the registry the guard names, under the instance's o
   assert.equal((await registryAgentOf(client("init_CIS-8004", rejected(ContractAddress.create(1n, 0n), "CIS-8004.agentOf", -7200)), REGISTRY, 5n)).kind, "failed");
   assert.equal((await registryAgentOf(client("init_CIS-8004", rejected(registryAt, "CIS-8004.view", -7200)), REGISTRY, 5n)).kind, "failed");
   assert.deepEqual(await registryAgentOf(client("CIS-8004", success), REGISTRY, 5n), { kind: "failed", why: "the registry's instance is named CIS-8004" });
+
+  // The entry as the seller and the pay tool read it: parsed, null when
+  // the registry says it isn't registered, and an error otherwise.
+  const returned = (b: Buffer) => ({ ...success, returnValue: ReturnValueOf.fromBuffer(b) });
+  assert.deepEqual(await agentEntry(client("init_CIS-8004", returned(bytes)), REGISTRY, 5n), entryOf(DEMO));
+  assert.equal(await agentEntry(client("init_CIS-8004", returned(Buffer.from([0]))), REGISTRY, 5n), null);
+  assert.equal(await agentEntry(client("init_CIS-8004", rejected(registryAt, "CIS-8004.agentOf", -7200)), REGISTRY, 5n), null);
+  await assert.rejects(agentEntry(client("init_CIS-8004", rejected(registryAt, "CIS-8004.agentOf", -7201)), REGISTRY, 5n), /^Error: the registry refused agentOf \(code -7201\)$/);
+  await assert.rejects(agentEntry(client("CIS-8004", success), REGISTRY, 5n), /^Error: the registry's instance is named CIS-8004$/);
+  await assert.rejects(agentEntry(client("init_CIS-8004", returned(Buffer.concat([bytes, Buffer.from([0])]))), REGISTRY, 5n), /1 bytes after the answer/);
 
   const ips = grpcApproverNode(
     {

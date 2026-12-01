@@ -292,6 +292,17 @@ export function echoExtensions(extensions: unknown, buyer: BuyerIdentity | null)
   return out;
 }
 
+/** What a challenge's buyer-badge extension asks for, read once
+ * `echoExtensions` has accepted it: whether the badge is required, and the
+ * registry the seller checks it in. Null when there is no such extension. */
+export function buyerAsk(extensions: unknown): { required: boolean; registry: unknown } | null {
+  const ours = isObject(extensions) ? extensions[BUYER_EXTENSION] : undefined;
+  if (isObject(ours) && isObject(ours.info)) {
+    return { required: ours.info.required === true, registry: ours.info.registry };
+  }
+  return null;
+}
+
 /** The x402 PaymentPayload for a guarded payment that is on chain, as the
  * PAYMENT-SIGNATURE header carries it (base64 of its JSON). The payload is
  * the transaction's hash and the agent's claim on it; our facilitator's

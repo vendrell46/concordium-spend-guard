@@ -34,9 +34,9 @@ import { AccountAddress } from "@concordium/web-sdk";
 
 import { type Badge, CARD_MAX_BYTES, caipContract, checkBadge, guardClaimMismatch } from "./ccd-card.ts";
 import { type Env, contractAddress, isLocal, nodeSettings, setting } from "./ccd-main.ts";
-import { type ApproverGrpcLike, type GrpcLike, type GuardAddress, chainOf, genesisHash, grpcGuardNode, registryAgentOf } from "./ccd-node.ts";
+import { type ApproverGrpcLike, type GrpcLike, type GuardAddress, agentEntry, chainOf, genesisHash, grpcGuardNode } from "./ccd-node.ts";
 import { type GuardConfig, guardConfig } from "./ccd-pay.ts";
-import { type AgentEntry, AGENT_NOT_FOUND, parseAgentOf } from "./ccd-registry.ts";
+import type { AgentEntry } from "./ccd-registry.ts";
 import { accountJson } from "./ccd-guard.ts";
 import type { SettleResponse, VerifyResponse } from "./ccd-settle.ts";
 import { BUYER_EXTENSION, MAX_TIMEOUT_S, canonicalJson, registryJson } from "./ccd-x402.ts";
@@ -533,12 +533,7 @@ export function demoResource(priceMicroCcd: string): SellerResource {
 /** The registry's entries and any guard's configuration, from our node. */
 export function grpcSellerChain(client: GrpcLike & Pick<ApproverGrpcLike, "getInstanceInfo">, schema: Buffer): SellerChain {
   return {
-    async entry(registry, id) {
-      const answer = await registryAgentOf(client, registry, id);
-      if (answer.kind === "ok") return parseAgentOf(answer.returnValue);
-      if (answer.kind === "reject" && answer.code === AGENT_NOT_FOUND) return null;
-      throw new Error(answer.kind === "reject" ? `the registry refused agentOf (code ${answer.code})` : answer.why);
-    },
+    entry: (registry, id) => agentEntry(client, registry, id),
     guardConfig: (guard) => guardConfig(grpcGuardNode(client, guard), schema),
   };
 }

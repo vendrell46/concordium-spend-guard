@@ -1,5 +1,7 @@
 # Building and testing
 
+The Concordium guard and its client: [concordium/README.md, "Running the tests"](concordium/README.md#running-the-tests). The rest of this page is the NEAR guard's.
+
 Rust 1.97.0 with the `wasm32-unknown-unknown` target, pinned in `rust-toolchain.toml` (rustup installs it on first use). Unit tests also need a C compiler: `near-crypto` builds `aws-lc-sys`.
 
 ## The quick check, and what each command prints
