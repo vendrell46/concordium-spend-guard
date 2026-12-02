@@ -3,9 +3,9 @@
   "network": "ccd:4221332d34e1694168c2a0c0b3fd0f27",
   "guard": "<13159,0>",
   "through": {
-    "block": "bc6d76a21cf0e9a0c2ad6def6272b1609e29211f3fecf448ceef534986e1ef0b",
-    "height": "51473529",
-    "time": "2026-11-30T02:28:29.830Z"
+    "block": "b51b1836b6ade7e8149fb383e7c501b404ff6bf13dace3fb27e26d239fe46dba",
+    "height": "51559377",
+    "time": "2026-12-02T02:17:48.243Z"
   },
   "complete": true,
   "checks": [
@@ -17,7 +17,7 @@
     {
       "name": "Every event reads",
       "ok": true,
-      "detail": "14 events, each of a known kind and size"
+      "detail": "16 events, each of a known kind and size"
     },
     {
       "name": "Every transaction the roles sent was read",
@@ -27,7 +27,7 @@
     {
       "name": "Every request is here, once, in order",
       "ok": true,
-      "detail": "requests 0 to 8"
+      "detail": "requests 0 to 9"
     },
     {
       "name": "What waits is what the record holds",
@@ -37,7 +37,7 @@
     {
       "name": "The balance is what came in less what went out",
       "ok": true,
-      "detail": "50 CCD in, 0 CCD withdrawn, 6.5 CCD paid, 43.5 CCD held"
+      "detail": "50 CCD in, 0 CCD withdrawn, 8.5 CCD paid, 41.5 CCD held"
     },
     {
       "name": "The rules the record ends with are the guard's",
@@ -57,32 +57,32 @@
         "owner",
         "approver"
       ],
-      "transactions": "14",
-      "sent": "14"
+      "transactions": "15",
+      "sent": "15"
     },
     {
       "account": "3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb",
       "roles": [
         "agent"
       ],
-      "transactions": "9",
-      "sent": "9"
+      "transactions": "10",
+      "sent": "10"
     }
   ],
   "totals": {
     "deposited": "50000000",
     "withdrawn": "0",
     "paid_autonomous": "1500000",
-    "paid_approved": "5000000",
-    "balance": "43500000",
+    "paid_approved": "7000000",
+    "balance": "41500000",
     "fees": [
       {
         "account": "3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM",
-        "microccd": "58672088"
+        "microccd": "75988767"
       },
       {
         "account": "3AUwX4pjUj7e35KxGypzVc3wkFnTx4nhE1s4ewo5DAGhhpMjYW",
-        "microccd": "143945946"
+        "microccd": "161445431"
       }
     ]
   },
@@ -260,6 +260,26 @@
         "time": "2026-11-29T02:30:19.830Z",
         "tx": "95a1141a9f2356d983ebd2b6c6fb81eec2b3701df48036f3d0869f7d422a633b",
         "detail": "1 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj"
+      }
+    },
+    {
+      "id": "9",
+      "asked": {
+        "time": "2026-12-02T02:11:44.243Z",
+        "tx": "1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d",
+        "by": "3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb"
+      },
+      "payee_agent": "1491",
+      "pay_to": "38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj",
+      "amount": "2000000",
+      "reference": "f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e",
+      "expires_at": "2026-12-02T02:16:34.243Z",
+      "decision": "held: AboveThreshold",
+      "outcome": {
+        "kind": "Paid",
+        "time": "2026-12-02T02:12:40.243Z",
+        "tx": "f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660",
+        "detail": "2 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, approved"
       }
     }
   ],
@@ -568,6 +588,51 @@
         "amount": "1000000",
         "reference": "2a418dc296301fa1137a2b22ed298bd0bcdd04449703565ad04f82b1829a6ba9",
         "mode": "Autonomous"
+      }
+    },
+    {
+      "n": 15,
+      "time": "2026-12-02T02:11:44.243Z",
+      "height": "51559195",
+      "block": "80ec8c3c38d1f3b79279eeca7616a0985e3baae624e020ad9b3f01825e7082c4",
+      "tx": "1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d",
+      "sender": "3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb",
+      "sent_as": null,
+      "roles": [
+        "agent"
+      ],
+      "call": "pay",
+      "event": {
+        "kind": "Held",
+        "requestId": "9",
+        "payeeAgent": "1491",
+        "payTo": "38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj",
+        "amount": "2000000",
+        "reason": "AboveThreshold",
+        "payloadHash": "220ddee948a193ce846ced2bd73c2c401d3a7e63d39bdfc88511d830921b84c6"
+      }
+    },
+    {
+      "n": 16,
+      "time": "2026-12-02T02:12:40.243Z",
+      "height": "51559223",
+      "block": "d39fc72a0373da1edb320fc90de1b244f109396a653afb31c5dfde82f95f35ba",
+      "tx": "f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660",
+      "sender": "3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM",
+      "sent_as": null,
+      "roles": [
+        "owner",
+        "approver"
+      ],
+      "call": "approve",
+      "event": {
+        "kind": "Paid",
+        "requestId": "9",
+        "payeeAgent": "1491",
+        "payTo": "38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj",
+        "amount": "2000000",
+        "reference": "f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e",
+        "mode": "Approved"
       }
     }
   ],

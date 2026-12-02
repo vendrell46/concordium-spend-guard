@@ -51,10 +51,12 @@ The guard `<13159,0>` has run on testnet since 25 Nov ([module `74272289…8b9f`
 | `csg-approve 5` | paid 3 CCD, after the registry was asked again | [`e8bca40b…`](https://ccdexplorer.io/testnet/transaction/e8bca40ba25f3df60760b30c80bd0bbf6b051fdf010c53a4b87153df3b3879ba) |
 | `csg-approve reject 6` | dropped, nothing paid | [`54cbcf0c…`](https://ccdexplorer.io/testnet/transaction/54cbcf0c2771202f4a75f7e4d081877c2ec46774a52c160535dc59cbb27e2e20) |
 | x402: buyer 1552 buys seller 1491's report | paid 1 CCD; the seller checked the buyer's badge, then settled once and delivered | [`95a1141a…`](https://ccdexplorer.io/testnet/transaction/95a1141a9f2356d983ebd2b6c6fb81eec2b3701df48036f3d0869f7d422a633b) |
+| x402: the same report at 2 CCD | held for the owner, `AboveThreshold` | [`1211e4b1…`](https://ccdexplorer.io/testnet/transaction/1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d) |
+| `csg-approve 9`, then the buyer's `pay` with `paid_tx` | paid 2 CCD; the tool read the approval from the chain, checked it paid this challenge, and claimed it without paying again; the seller settled once and delivered | [`f2f563ad…`](https://ccdexplorer.io/testnet/transaction/f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660) |
 
 The agent paid no fees: every `pay` was sponsored. A paying `pay` uses about 2,140 NRG, about 17.7 test CCD of the sponsor's.
 
-**The record.** [`concordium/record/testnet.md`](concordium/record/testnet.md) is the guard's whole history as `csg-record` read it on 30 Nov, through block 51,473,529: 9 requests and 14 events, each with its transaction, block, time and sender. It is **complete**: every transaction its roles sent is accounted for by their nonces, request ids run from 0 to 8 with each decided once, what waits is the guard's queue, 50 CCD in less 6.5 CCD paid is the 43.5 CCD the guard holds, and the rules the events leave are the guard's. The same file maps the record onto Article 12(3) of the EU AI Act (period of use, reference database, input, the people who verified), as record keeping in that style.
+**The record.** [`concordium/record/testnet.md`](concordium/record/testnet.md) is the guard's whole history as `csg-record` read it on 2 Dec, through block 51,559,377: 10 requests and 16 events, each with its transaction, block, time and sender. It is **complete**: every transaction its roles sent is accounted for by their nonces, request ids run from 0 to 9 with each decided once, what waits is the guard's queue, 50 CCD in less 8.5 CCD paid is the 41.5 CCD the guard holds, and the rules the events leave are the guard's. The same file maps the record onto Article 12(3) of the EU AI Act (period of use, reference database, input, the people who verified), as record keeping in that style.
 
 ## Why the limits hold
 
@@ -62,8 +64,8 @@ The agent paid no fees: every `pay` was sponsored. A paying `pay` uses about 2,1
 - **The agent's key can only ask.** Its account holds no CCD, and `csg-pay-mcp` refuses to start if it does. Every other entrypoint that moves money or changes a rule is the owner's or the approver's (anyone may deposit, or prune requests past their expiry), and an agent key that leaks is replaced with one `setAgent`.
 - **It pays the registry's wallet, not an address the agent was given.** A payment names an agent id, and `pay_to` must be exactly that agent's wallet, read in the same transaction. Checking status as well as the wallet matters: CIS-8004's `revoke` leaves the wallet set.
 - **A person approves one exact payment.** The approval carries the full payload, and its hash is the one the agent's tool printed when the guard held it. If anything differs, the guard refuses (`PayloadMismatch`).
-- **Only the agent can claim its x402 payment.** A guarded payment is final before the seller sees it, so its hash is public. The x402 payload carries the agent's signature over the hash as well, so someone watching the chain can't settle it first.
-- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 80 mutants of the guard and 814 of the Concordium client, each caught when it was last run.
+- **Only the agent can claim its x402 payment.** A guarded payment is final before the seller sees it, so its hash is public. The x402 payload carries the agent's signature over the hash as well, so someone watching the chain can't settle it first. A payment held for a person is claimed the same way once approved: given the approval's hash, the tool reads that transaction from our node and runs the facilitator's own checks before the agent's key signs anything.
+- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 80 mutants of the guard and 840 of the Concordium client, each caught when it was last run.
 
 ## Who it's for
 
@@ -79,7 +81,7 @@ Setup: Rust through rustup (`rust-toolchain.toml` brings the toolchain and the `
 | Do | See |
 | --- | --- |
 | `cd concordium && ../tools/clean cargo +stable fetch && cd ..` then `tools/clean scripts/ccd-test.sh --offline --locked` | `test result: ok. 45 passed` for the guard (both contracts deployed on `concordium-smart-contract-testing`'s chain), `8 passed` for the schema, `4 passed` for the registry's answers |
-| `(cd client && npm ci --ignore-scripts && npm test)` | `pass 448` and `fail 0`: the tool, the facilitator, the approver, the seller and the record, against mocks of the node built from the guard's own vectors and testnet's answers |
+| `(cd client && npm ci --ignore-scripts && npm test)` | `pass 453` and `fail 0`: the tool, the facilitator, the approver, the seller and the record, against mocks of the node built from the guard's own vectors and testnet's answers |
 | `CSG_NODE=grpc.testnet.concordium.com:20000 CSG_GUARD="<13159,0>" node client/bin/csg-record.ts --md` | the testnet guard's record, read now, ending in `**Complete:** every check below passed.`; no key needed |
 | `python3 -I tools/mutate_ccd.py . tools/clean <backup dir>` | `caught` for each weakened check in the guard, then `80 mutants; survived: none` |
 | `scripts/ccd-deployable.sh` | the guard built as deployed (cargo-concordium 5, schema embedded, no local paths), and its whole suite run again on that file |

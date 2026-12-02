@@ -132,6 +132,35 @@ export function guardPaymentOf(summary: BlockItemSummary, guard: GuardAddress, t
 
 // ---- x402 -----------------------------------------------------------------
 
+const PREFIX = "invalid_exact_concordium_guard";
+
+/** Whether a guard payment paid these requirements, for the challenge whose
+ * reference (hex) is `reference`: null when it did, or x402's reason and
+ * why not. `/verify` and `/settle` read a payment with it, and so does the
+ * `pay` tool before it claims a payment made earlier (ccd-pay.ts), so the
+ * tool signs a claim only where the facilitator will honour it. The
+ * requirements must already have passed `requirementsProblem`. */
+export function paymentMismatch(
+  paid: Paid,
+  req: Record<string, unknown>,
+  reference: string,
+): { reason: string; message: string } | null {
+  const extra = req.extra as Record<string, unknown>;
+  if (paid.payTo !== req.payTo) {
+    return { reason: `${PREFIX}_recipient_mismatch`, message: "the guard paid another account" };
+  }
+  if (paid.amount !== u64(req.amount as string, "amount")) {
+    return { reason: `${PREFIX}_amount_mismatch`, message: "the guard paid another amount" };
+  }
+  if (paid.payeeAgent !== u64(extra.agentTokenId as string, "agentTokenId")) {
+    return { reason: `${PREFIX}_agent_mismatch`, message: "the guard paid for another agent" };
+  }
+  if (paid.reference !== reference) {
+    return { reason: `${PREFIX}_reference_mismatch`, message: "the payment was for another challenge" };
+  }
+  return null;
+}
+
 export type VerifyResponse =
   | { isValid: true; payer: string }
   | { isValid: false; invalidReason: string; invalidMessage: string; payer?: string };
@@ -238,8 +267,6 @@ function no(reason: string, message: string, txHash = ""): Checked {
   return { ok: false, reason, message: plain(message), txHash };
 }
 
-const PREFIX = "invalid_exact_concordium_guard";
-
 async function check(body: unknown, deps: SettleDeps): Promise<Checked> {
   if (!isObject(body) || body.x402Version !== 2) {
     return no("invalid_x402_version", "only x402 version 2 is read");
@@ -307,18 +334,9 @@ async function check(body: unknown, deps: SettleDeps): Promise<Checked> {
   } catch (e) {
     return no("invalid_transaction_state", (e as Error).message, txHash);
   }
-  const extra = req.extra as Record<string, unknown>;
-  if (paid.payTo !== req.payTo) {
-    return no(`${PREFIX}_recipient_mismatch`, "the guard paid another account", txHash);
-  }
-  if (paid.amount !== u64(req.amount as string, "amount")) {
-    return no(`${PREFIX}_amount_mismatch`, "the guard paid another amount", txHash);
-  }
-  if (paid.payeeAgent !== u64(extra.agentTokenId as string, "agentTokenId")) {
-    return no(`${PREFIX}_agent_mismatch`, "the guard paid for another agent", txHash);
-  }
-  if (paid.reference !== reference) {
-    return no(`${PREFIX}_reference_mismatch`, "the payment was for another challenge", txHash);
+  const mismatch = paymentMismatch(paid, req, reference);
+  if (mismatch !== null) {
+    return no(mismatch.reason, mismatch.message, txHash);
   }
   // Last, so a payment that doesn't match says so first.
   if (!claimShape(payload.claim)) {

@@ -688,7 +688,9 @@ test("approve: shown, dry-run, typed back, dry-run again, signed, read from even
   assert.equal(w.submitted.length, 1);
   const tx = w.submitted[0];
   const hash = transactionHash(tx);
-  assert.equal(w.out.at(-1), `Paid 1.5 CCD to ${BOB} (transaction ${hash}).`);
+  assert.equal(w.out.at(-2), `Paid 1.5 CCD to ${BOB} (transaction ${hash}).`);
+  // How the agent gets its x402 PAYMENT-SIGNATURE for an approved payment.
+  assert.equal(w.out.at(-1), `If the agent asked with an x402 challenge, give it ${hash}: its pay tool takes it as paid_tx and answers with the PAYMENT-SIGNATURE.`);
   assert.ok(w.out.includes(`Hash       ${payloadHash(schema, GUARD, (await heldTypical()).payload)}`));
 
   // The transaction: one update of the guard's approve, nothing attached,
@@ -857,7 +859,8 @@ test("after the hand-over, every failure is a report, never a throw", async () =
   // The submission failed, but the transaction ran: it's read by hash.
   const lost = world({ submit: async () => Promise.reject(new Error("connection reset")) });
   assert.equal(await runApprover(["258"], lost.deps), 0);
-  assert.match(lost.out.at(-1)!, /^Paid 1\.5 CCD/);
+  assert.match(lost.out.at(-2)!, /^Paid 1\.5 CCD/);
+  assert.match(lost.out.at(-1)!, /paid_tx/);
 
   const silent = world({ submit: () => new Promise<string>(() => {}), status: async () => ({ kind: "absent" }) });
   silent.deps.submitMs = 5;

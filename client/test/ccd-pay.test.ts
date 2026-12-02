@@ -26,7 +26,20 @@ import {
   parseCcdPayInput,
 } from "../src/ccd-pay.ts";
 import { serve } from "../src/mcp.ts";
-import { AccountAddress } from "@concordium/web-sdk";
+import {
+  AccountAddress,
+  CcdAmount,
+  ContractAddress,
+  ContractEvent,
+  Energy,
+  Parameter,
+  ReceiveName,
+  TransactionEventTag,
+  TransactionHash,
+  TransactionKindString,
+  TransactionSummaryType,
+} from "@concordium/web-sdk";
+import type { ItemStatus } from "../src/ccd-send.ts";
 
 import { BUYER_EXTENSION, TESTNET, challengeReference, claimMessage } from "../src/ccd-x402.ts";
 import { TESTNET_CIS8, cardBytes, cardHash } from "../src/ccd-card.ts";
@@ -232,7 +245,14 @@ test("a held request answered for another id, or not exactly, is refused", async
 
 test("pay takes an x402 challenge alone, or a payment field by field", () => {
   assert.deepEqual(parseCcdPayInput({ x402: { any: 1 } }), { x402: { any: 1 } });
-  assert.throws(() => parseCcdPayInput({ x402: {}, amount: "1" }), /comes alone/);
+  assert.throws(() => parseCcdPayInput({ x402: {}, amount: "1" }), /comes alone, or with paid_tx/);
+  // A payment made earlier, to claim: x402 and the transaction's hash.
+  assert.deepEqual(parseCcdPayInput({ x402: { any: 1 }, paid_tx: HASH }), { x402: { any: 1 }, paid_tx: HASH });
+  assert.throws(() => parseCcdPayInput({ x402: {}, paid_tx: HASH, amount: "1" }), /comes alone, or with paid_tx/);
+  for (const paid_tx of ["CD".repeat(32), "cd".repeat(31), `${"cd".repeat(32)}0`, 5, null, ""]) {
+    assert.throws(() => parseCcdPayInput({ x402: {}, paid_tx }), /paid_tx must be a transaction hash/, String(paid_tx));
+  }
+  assert.throws(() => parseCcdPayInput({ payee_agent: "5", pay_to: BOB, amount: "1", paid_tx: HASH }), /no input "paid_tx"/);
   assert.deepEqual(parseCcdPayInput({ payee_agent: "5", pay_to: BOB, amount: "1.5" }), { payee_agent: "5", pay_to: BOB, amount: "1.5" });
   const full = { payee_agent: "0", pay_to: BOB, amount: "1", reference: "ab".repeat(32), expires_in_s: 60 };
   assert.deepEqual(parseCcdPayInput(full), full);
@@ -528,7 +548,7 @@ test("the MCP server serves the Concordium tool under its own name", async () =>
   assert.deepEqual(replies[1].result.tools, [CCD_PAY_TOOL]);
   assert.deepEqual(replies[2].result, { content: [{ type: "text", text: "held" }], isError: false });
   assert.equal(CCD_PAY_TOOL.inputSchema.additionalProperties, false);
-  assert.deepEqual(Object.keys(CCD_PAY_TOOL.inputSchema.properties), ["x402", "payee_agent", "pay_to", "amount", "reference", "expires_in_s"]);
+  assert.deepEqual(Object.keys(CCD_PAY_TOOL.inputSchema.properties), ["x402", "paid_tx", "payee_agent", "pay_to", "amount", "reference", "expires_in_s"]);
 });
 
 // ---- x402: the claim and the buyer's badge ----------------------------------
@@ -592,7 +612,7 @@ test("x402: without a claim signer nothing is paid; a claim that fails after pay
   const r = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [paidFor(c)], tx_hash: HASH }).sender, claim: broken });
   assert.equal(r.status, "paid");
   assert.doesNotMatch(r.text, /PAYMENT-SIGNATURE /);
-  assert.match(r.text, /The claim couldn't be signed \(the key\\nis gone\), so there is no PAYMENT-SIGNATURE: do not pay again\.$/);
+  assert.match(r.text, new RegExp(`The claim couldn't be signed \\(the key\\\\nis gone\\), so there is no PAYMENT-SIGNATURE: do not pay again\\. To try the claim again, call pay with this x402 challenge and paid_tx ${HASH}\\.$`));
   // A refused payment has no header, and nothing is claimed.
   claims.length = 0;
   const refused = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [event("Refused")], tx_hash: HASH }).sender, claim });
@@ -766,4 +786,233 @@ test("x402: our own badge is checked before a seller that asks for one is paid",
     ccdPay({ x402: local }, { guard: GUARD, node, schema, sponsor: ALICE, network: LOCAL, sender: none.sender, claim, buyer, readEntry: reader(ourEntry(card)).readEntry }),
     /ours doesn't hold/,
   );
+});
+
+// ---- x402: claiming a payment made earlier (paid_tx) -------------------------
+
+const GUARD_ADDR = ContractAddress.create(1n, 7n);
+const REGISTRY_ADDR = ContractAddress.create(12802n, 0n);
+const PAID_TX = "e1".repeat(32);
+
+/** A `Paid` for `challenge`'s first entry, as the guard logs it: request
+ * 9, then the entry's agent, payee and amount unless changed, the
+ * challenge's reference unless changed, and the mode (1 is `Approved`). */
+function paidEvent(
+  challenge: ReturnType<typeof x402Challenge>,
+  over: { mode?: number; agent?: bigint; to?: string; amount?: bigint; reference?: Uint8Array } = {},
+) {
+  const u64 = (n: bigint) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(n);
+    return b;
+  };
+  return Buffer.concat([
+    Buffer.from([2]),
+    u64(9n),
+    Buffer.from([8]),
+    u64(over.agent ?? 5n),
+    Buffer.from(AccountAddress.fromBase58(over.to ?? BOB).decodedAddress),
+    u64(over.amount ?? 1_500_000n),
+    Buffer.from(over.reference ?? challengeReference(2, challenge.resource, challenge.accepts[0])),
+    Buffer.from([over.mode ?? 1]),
+  ]).toString("hex");
+}
+
+/** A finalized `approve` (or `pay`) of GUARD that logged `events` and sent
+ * `amount` to `to`, as the SDK reports it. */
+function summaryOf(o: { events: string[]; entrypoint?: string; to?: string; amount?: bigint; hash?: string; guard?: ContractAddress.Type; failed?: boolean }) {
+  const guard = o.guard ?? GUARD_ADDR;
+  const base = {
+    type: TransactionSummaryType.AccountTransaction,
+    hash: TransactionHash.fromHexString(o.hash ?? PAID_TX),
+    index: 0n,
+    energyCost: Energy.create(1800n),
+    cost: 1n,
+    sender: AccountAddress.fromBase58(ALICE),
+  };
+  if (o.failed) {
+    return { ...base, transactionType: TransactionKindString.Failed, rejectReason: null } as never;
+  }
+  return {
+    ...base,
+    transactionType: TransactionKindString.Update,
+    events: [
+      { tag: TransactionEventTag.Interrupted, address: guard, events: [] },
+      {
+        tag: TransactionEventTag.Updated,
+        address: REGISTRY_ADDR,
+        instigator: { type: "AddressContract", address: guard },
+        amount: CcdAmount.fromMicroCcd(0n),
+        contractVersion: 1,
+        message: Parameter.empty(),
+        receiveName: ReceiveName.fromString("cis8004.agentOf"),
+        events: [],
+      },
+      { tag: TransactionEventTag.Resumed, address: guard, success: true },
+      { tag: TransactionEventTag.Interrupted, address: guard, events: [] },
+      { tag: TransactionEventTag.Transferred, from: guard, to: AccountAddress.fromBase58(o.to ?? BOB), amount: CcdAmount.fromMicroCcd(o.amount ?? 1_500_000n) },
+      { tag: TransactionEventTag.Resumed, address: guard, success: true },
+      {
+        tag: TransactionEventTag.Updated,
+        address: guard,
+        instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(ALICE) },
+        amount: CcdAmount.fromMicroCcd(0n),
+        contractVersion: 1,
+        message: Parameter.empty(),
+        receiveName: ReceiveName.fromString(`ccd_spend_guard.${o.entrypoint ?? "approve"}`),
+        events: o.events.map((e) => ContractEvent.fromHexString(e)),
+      },
+    ],
+  } as never;
+}
+
+/** Our node's answer for one hash, recording what was asked. */
+function statusOf(answer: ItemStatus | Error) {
+  const asked: string[] = [];
+  return {
+    asked,
+    status: async (txHash: string) => {
+      asked.push(txHash);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  };
+}
+const finalized = (summary: unknown): ItemStatus => ({ kind: "finalized", summary: summary as never });
+
+test("x402 with paid_tx: an approved payment of this challenge is claimed, and nothing is paid again", async () => {
+  const { node, calls } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const c = x402Challenge();
+  const none = sender(new Error("must not be called"));
+  const look = statusOf(finalized(summaryOf({ events: [paidEvent(c)] })));
+  claims.length = 0;
+  const r = await ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, status: look.status });
+  assert.equal(r.status, "paid");
+  assert.deepEqual(none.sent, []);
+  assert.deepEqual(look.asked, [PAID_TX]);
+  // Only the guard's view was read from it: nothing else ran.
+  assert.equal(calls.map((x) => x.entrypoint).join(), "view");
+  assert.deepEqual(claims, [claimMessage(TESTNET, PAID_TX)]);
+  assert.equal(r.tx_hash, PAID_TX);
+  assert.equal(r.request_id, "9");
+  assert.equal(r.reference, Buffer.from(challengeReference(2, c.resource, c.accepts[0])).toString("hex"));
+  assert.match(r.text, new RegExp(`^paid: request 9 was approved and paid, 1\\.5 CCD to ${BOB} \\(agent 5\\); nothing was paid again\\nx402 reference ${r.reference}\\ntransaction ${PAID_TX}\\n`));
+  assert.deepEqual(headerOf(r.text), { x402Version: 2, resource: c.resource, accepted: c.accepts[0], payload: { txHash: PAID_TX, claim: SIG } });
+
+  // An earlier pay whose answer was lost is claimed the same way.
+  const lost = statusOf(finalized(summaryOf({ entrypoint: "pay", events: [paidEvent(c, { mode: 0 })] })));
+  const l = await ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, status: lost.status });
+  assert.match(l.text, /^paid: request 9 was paid, 1\.5 CCD/);
+  assert.equal((headerOf(l.text).payload as { txHash: string }).txHash, PAID_TX);
+
+  // On a local chain the claim names that chain.
+  const LOCAL = "ccd:12121212121212121212121212121212";
+  const local = x402Challenge({ network: LOCAL });
+  claims.length = 0;
+  await ccdPay({ x402: local, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, network: LOCAL, sender: none.sender, claim, status: statusOf(finalized(summaryOf({ events: [paidEvent(local)] }))).status });
+  assert.deepEqual(claims, [claimMessage(LOCAL, PAID_TX)]);
+});
+
+test("x402 with paid_tx: anything but this challenge's payment by the guard is refused before the claim is signed", async () => {
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const c = x402Challenge();
+  const other = "3LJ1gLe2K1fxnVr66YbkBijJLYGBSp3wmV8VadGzb1TzcXNtAV";
+  const cases: [string, ItemStatus | Error, RegExp][] = [
+    ["unknown to our node", { kind: "absent" }, new RegExp(`our node doesn't know transaction ${PAID_TX}`)],
+    ["not final", { kind: "pending" }, /isn't final yet: call again once it is/],
+    ["a summary the SDK can't read", { kind: "finalized", summary: null }, /unknown to this SDK/],
+    ["the node fails", new Error("node down"), /node down/],
+    ["another transaction's summary", finalized(summaryOf({ events: [paidEvent(c)], hash: "e2".repeat(32) })), /our node answered for another transaction/],
+    ["a failed transaction", finalized(summaryOf({ events: [], failed: true })), /is not one payment by the guard: the transaction failed/],
+    ["another guard", finalized(summaryOf({ events: [paidEvent(c)], guard: ContractAddress.create(1n, 8n) })), /is not one payment by the guard: the guard didn't run/],
+    ["a refusal", finalized(summaryOf({ entrypoint: "pay", events: [event("Refused")] })), /is not one payment by the guard: the guard logged Refused, not one payment/],
+    ["another challenge", finalized(summaryOf({ events: [paidEvent(c, { reference: new Uint8Array(32).fill(7) })] })), /didn't pay this challenge: the payment was for another challenge/],
+    ["another amount", finalized(summaryOf({ events: [paidEvent(c, { amount: 1n })], amount: 1n })), /didn't pay this challenge: the guard paid another amount/],
+    ["another payee", finalized(summaryOf({ events: [paidEvent(c, { to: other })], to: other })), /didn't pay this challenge: the guard paid another account/],
+    ["another agent", finalized(summaryOf({ events: [paidEvent(c, { agent: 6n })] })), /didn't pay this challenge: the guard paid for another agent/],
+    ["approve logged as autonomous", finalized(summaryOf({ events: [paidEvent(c, { mode: 0 })] })), /approve paid as Autonomous/],
+  ];
+  for (const [name, answer, why] of cases) {
+    const none = sender(new Error("must not be called"));
+    claims.length = 0;
+    await assert.rejects(
+      ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, status: statusOf(answer).status }),
+      why,
+      name,
+    );
+    assert.deepEqual(claims, [], name);
+    assert.deepEqual(none.sent, [], name);
+  }
+  // A challenge the guard can't pay isn't claimed either: it's refused
+  // before our node is asked.
+  const look = statusOf(new Error("must not be asked"));
+  await assert.rejects(
+    ccdPay({ x402: x402Challenge({ extra: { agentRegistry: "<12801,0>", agentTokenId: "5" } }), paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, claim, status: look.status }),
+    /is not the guard's <12802,0>/,
+  );
+  assert.deepEqual(look.asked, []);
+  // Without a way to read transactions, or to sign a claim, nothing is claimed.
+  await assert.rejects(
+    ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, claim }),
+    /can't read transactions, so it can't claim a payment made earlier/,
+  );
+  await assert.rejects(
+    ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, status: statusOf(finalized(summaryOf({ events: [paidEvent(c)] }))).status }),
+    /can't sign a claim/,
+  );
+});
+
+test("x402 with paid_tx: our badge goes with the claim, and one that fails is a note, since the money has moved", async () => {
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const card = ourCard();
+  const buyer = { agentTokenId: "1552", card };
+  const ask = (required: boolean) => ({
+    ...x402Challenge(),
+    extensions: { [BUYER_EXTENSION]: { info: { required, registry: "<12802,0>" }, schema: {} } },
+  });
+  const run = (c: ReturnType<typeof ask>, entry: AgentEntry) =>
+    ccdPay({ x402: c, paid_tx: PAID_TX }, {
+      guard: GUARD,
+      node,
+      schema,
+      sponsor: ALICE,
+      sender: sender(new Error("must not be called")).sender,
+      claim,
+      buyer,
+      readEntry: reader(entry).readEntry,
+      status: statusOf(finalized(summaryOf({ events: [paidEvent(c as never)] }))).status,
+    });
+  // It holds: the badge goes with the claim.
+  const good = await run(ask(true), ourEntry(card));
+  assert.equal((headerOf(good.text).extensions as Record<string, { info: { card: string } }>)[BUYER_EXTENSION].info.card, Buffer.from(card).toString("base64"));
+  assert.doesNotMatch(good.text, /will refuse/);
+  // Required, and ours fails now: still claimed, with the reason.
+  const revoked = await run(ask(true), ourEntry(card, { status: "Revoked" }));
+  assert.equal(revoked.status, "paid");
+  assert.match(revoked.text, /\nthe seller sells only to agents with a badge, and ours doesn't hold \(the entry is revoked\): the seller will refuse the resource until it does\nx402 PAYMENT-SIGNATURE /);
+  // Asked for, not required: echoed as it came, with no failing badge.
+  const optional = ask(false);
+  const o = await run(optional, ourEntry(card, { status: "Revoked" }));
+  assert.deepEqual(headerOf(o.text).extensions, optional.extensions);
+  assert.doesNotMatch(o.text, /will refuse/);
+});
+
+test("x402: a payment held for a human says how to claim it once approved; a direct one doesn't", async () => {
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const c = x402Challenge();
+  const u64 = (n: bigint) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(n);
+    return b;
+  };
+  // Held: request 9, agent 5, to BOB, 1.5 CCD, the first reason, a hash.
+  const held = Buffer.concat([Buffer.from([1]), u64(9n), Buffer.from([8]), u64(5n), Buffer.from(AccountAddress.fromBase58(BOB).decodedAddress), u64(1_500_000n), Buffer.from([0]), Buffer.alloc(32, 0x5a)]).toString("hex");
+  claims.length = 0;
+  const r = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [held], tx_hash: HASH }).sender, claim });
+  assert.equal(r.status, "pending");
+  assert.match(r.text, /\nOnce it is approved, call pay with this same x402 challenge and paid_tx set to the approval's transaction hash: that pays nothing again, and gives the PAYMENT-SIGNATURE\.\nx402 reference /);
+  assert.doesNotMatch(r.text, /PAYMENT-SIGNATURE [A-Za-z0-9+/=]/);
+  assert.deepEqual(claims, []);
+  const d = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [held], tx_hash: HASH }).sender });
+  assert.doesNotMatch(d.text, /paid_tx/);
 });

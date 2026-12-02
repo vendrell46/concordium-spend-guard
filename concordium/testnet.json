@@ -46,6 +46,14 @@
     {
       "step": "x402: buyer 1552 buys the seller's report, 1 CCD to agent 1491",
       "hash": "95a1141a9f2356d983ebd2b6c6fb81eec2b3701df48036f3d0869f7d422a633b"
+    },
+    {
+      "step": "x402: buyer 1552's 2 CCD purchase, held for the owner as request 9",
+      "hash": "1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d"
+    },
+    {
+      "step": "csg-approve 9: paid 2 CCD to agent 1491; the buyer claimed it with paid_tx",
+      "hash": "f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660"
     }
   ],
   "buyerAgent": "1552",

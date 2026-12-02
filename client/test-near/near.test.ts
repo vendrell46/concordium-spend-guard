@@ -113,9 +113,11 @@ test("it signs one call: request_payment on the guard, with no deposit", async (
 test("a transaction that isn't answered in time is unknown, with its hash", async () => {
   const { url, server } = await rpc(never);
   try {
-    const out = await sender(url, 100).sender.requestPayment(args, 40);
+    // The budget covers signing too, which can take over 100 ms on a busy
+    // machine; then nothing was sent, and the answer is rightly "rejected".
+    const out = await sender(url, 1000).sender.requestPayment(args, 40);
     assert.equal(out.kind, "unknown");
-    assert.match((out as { why: string }).why, /no answer within 0\.1 s/);
+    assert.match((out as { why: string }).why, /no answer within 1 s/);
     assert.match(String(out.tx_hash), /^[1-9A-HJ-NP-Za-km-z]{43,44}$/);
   } finally {
     server.closeAllConnections();
@@ -203,6 +205,11 @@ test("transactions go one at a time: a later nonce could kill an earlier one", a
     const { sender: s } = sender(url);
     const first = s.requestPayment(args, 40);
     const second = s.requestPayment(args, 40);
+    // Wait for the first to reach the node (signing can take a while on a
+    // busy machine), then give the second time to start if it could.
+    for (const end = Date.now() + 10_000; order.length === 0 && Date.now() < end; ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.deepEqual(order, ["start 1"]);
     release(null);

@@ -19,12 +19,15 @@ import {
   u64,
 } from "./ccd-guard.ts";
 import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
+import type { ItemStatus } from "./ccd-send.ts";
+import { guardPaymentOf, paymentMismatch } from "./ccd-settle.ts";
 import { plain, printable } from "./display.ts";
 import { type BuyerIdentity, type ClaimSignature, buyerAsk, claimMessage, echoExtensions, paymentHeader, registryJson, requestFromChallenge, TESTNET } from "./ccd-x402.ts";
 import { checkBadge, guardClaimMismatch } from "./ccd-card.ts";
 import type { AgentEntry } from "./ccd-registry.ts";
 
 import {
+  TransactionHash,
   deserializeTypeValue,
   parseRawModuleSchema,
   serializeSchemaType,
@@ -383,7 +386,10 @@ export interface DirectInput {
   expires_in_s?: number;
 }
 
-export type CcdPayInput = { x402: unknown } | DirectInput;
+/** An x402 challenge to pay, or, with `paid_tx`, one already paid by that
+ * transaction (a held payment a person approved, or an earlier `pay` whose
+ * answer was lost) to claim without paying again. */
+export type CcdPayInput = { x402: unknown; paid_tx?: string } | DirectInput;
 
 const DIRECT_FIELDS = ["payee_agent", "pay_to", "amount", "reference", "expires_in_s"];
 
@@ -396,10 +402,16 @@ export function parseCcdPayInput(value: unknown): CcdPayInput {
   const input = value as Record<string, unknown>;
   const keys = Object.keys(input);
   if (keys.includes("x402")) {
-    if (keys.length !== 1) {
-      throw new Error("an x402 challenge comes alone: the challenge says what to pay");
+    if (keys.some((key) => key !== "x402" && key !== "paid_tx")) {
+      throw new Error("an x402 challenge comes alone, or with paid_tx: the challenge says what to pay");
     }
-    return { x402: input.x402 };
+    if (!keys.includes("paid_tx")) {
+      return { x402: input.x402 };
+    }
+    if (typeof input.paid_tx !== "string" || !/^[0-9a-f]{64}$/.test(input.paid_tx)) {
+      throw new Error("paid_tx must be a transaction hash, 64 lowercase hex characters");
+    }
+    return { x402: input.x402, paid_tx: input.paid_tx };
   }
   for (const key of keys) {
     if (!DIRECT_FIELDS.includes(key)) {
@@ -516,6 +528,12 @@ function report(
             ? []
             : [`WARNING: the guard's hash is not this payload's (${ours}). Do not approve.`]),
           `The approver reads it from the guard (viewPending ${id}) and approves that exact payload.`,
+          ...(reference === null
+            ? []
+            : [
+                "Once it is approved, call pay with this same x402 challenge and paid_tx set to the approval's " +
+                  "transaction hash: that pays nothing again, and gives the PAYMENT-SIGNATURE.",
+              ]),
         ];
       }
     }
@@ -597,6 +615,107 @@ export async function ownBadgeProblems(
   return mismatch === null ? [] : [mismatch];
 }
 
+/** The extensions an x402 payment carries back, and why a seller that
+ * requires our badge would refuse it (null when it wouldn't). A seller that
+ * asks for a badge gets ours, checked first as it will check it
+ * (`ownBadgeProblems`); one that asks without requiring it gets the
+ * extension back as it came when ours fails, rather than a failing badge. */
+async function x402Extensions(
+  challenge: unknown,
+  buyer: BuyerIdentity | null,
+  readEntry: EntryReader | undefined,
+  network: string,
+  guard: GuardAddress,
+  config: GuardConfig,
+): Promise<{ extensions: Record<string, unknown> | undefined; refusal: string | null }> {
+  const asked = (challenge as Record<string, unknown>).extensions;
+  let extensions = echoExtensions(asked, buyer);
+  const ask = buyerAsk(asked);
+  if (buyer === null || ask === null) {
+    return { extensions, refusal: null };
+  }
+  if (readEntry === undefined) {
+    throw new Error("this tool can't read the registry, so it can't check its own badge");
+  }
+  const problems = await ownBadgeProblems(buyer, ask.registry, readEntry, network, guard, config);
+  if (problems.length === 0) {
+    return { extensions, refusal: null };
+  }
+  if (ask.required) {
+    return { extensions, refusal: `the seller sells only to agents with a badge, and ours doesn't hold (${problems.map(plain).join("; ")})` };
+  }
+  // Asked for, not required: no badge rather than one that fails.
+  extensions = echoExtensions(asked, null);
+  return { extensions, refusal: null };
+}
+
+/** Claims an x402 payment the guard has already made, without paying
+ * again: a held payment that a person approved (the approval's transaction
+ * paid it), or an earlier `pay` whose answer was lost. Before the agent's
+ * key signs anything, the transaction is read from our node and checked
+ * exactly as our facilitator's `/verify` will check it (ccd-settle.ts): a
+ * final `pay` or `approve` of this guard that made one payment, and that
+ * payment is this challenge's (payee, amount, agent and reference). So a
+ * claim is signed only for a payment the facilitator will honour, and
+ * never for a hash someone merely hands the agent. Throws, saying why, for
+ * anything else: nothing moves here either way. */
+async function claimPaid(
+  txHash: string,
+  from: { resource: unknown; accepted: Record<string, unknown>; reference: string },
+  extensions: Record<string, unknown> | undefined,
+  refusal: string | null,
+  deps: {
+    guard: GuardAddress;
+    schema: Buffer;
+    network: string | undefined;
+    claim: (message: string) => Promise<ClaimSignature>;
+    status: ((txHash: string) => Promise<ItemStatus>) | undefined;
+  },
+): Promise<CcdPayReport> {
+  if (deps.status === undefined) {
+    throw new Error("this tool can't read transactions, so it can't claim a payment made earlier");
+  }
+  const status = await deps.status(txHash);
+  if (status.kind === "absent") {
+    throw new Error(`our node doesn't know transaction ${txHash}`);
+  }
+  if (status.kind === "pending") {
+    throw new Error(`transaction ${txHash} isn't final yet: call again once it is`);
+  }
+  if (status.summary === null) {
+    throw new Error(`our node's summary of ${txHash} is unknown to this SDK`);
+  }
+  if (TransactionHash.toHexString(status.summary.hash) !== txHash) {
+    throw new Error("our node answered for another transaction");
+  }
+  let made: ReturnType<typeof guardPaymentOf>;
+  try {
+    made = guardPaymentOf(status.summary, deps.guard, eventType(deps.schema));
+  } catch (e) {
+    throw new Error(`transaction ${txHash} is not one payment by the guard: ${(e as Error).message}`);
+  }
+  const p = made.paid;
+  const mismatch = paymentMismatch(p, from.accepted, from.reference);
+  if (mismatch !== null) {
+    throw new Error(`transaction ${txHash} didn't pay this challenge: ${mismatch.message}`);
+  }
+  const how = made.entrypoint === "approve" ? "approved and paid" : "paid";
+  const lines = [
+    `paid: request ${p.requestId} was ${how}, ${ccd(p.amount)} to ${p.payTo} (agent ${p.payeeAgent}); nothing was paid again`,
+    `x402 reference ${from.reference}`,
+    `transaction ${txHash}`,
+  ];
+  if (refusal !== null) {
+    // The money has moved, so this is a note, not a refusal: the seller
+    // refuses the resource, unsettled, until our badge holds again. The
+    // problems in it are escaped already.
+    lines.push(`${refusal}: the seller will refuse the resource until it does`);
+  }
+  const signature = await deps.claim(claimMessage(deps.network ?? TESTNET, txHash));
+  lines.push(`x402 PAYMENT-SIGNATURE ${paymentHeader(from.resource, from.accepted, txHash, signature, extensions)}`);
+  return { status: "paid", text: lines.join("\n"), request_id: p.requestId.toString(), tx_hash: txHash, reference: from.reference };
+}
+
 /** Asks the guard for one payment. Throws, before anything is sent, on
  * input the guard would refuse to read; everything after sending comes back
  * as a report, because by then the payment may have happened. */
@@ -620,6 +739,8 @@ export async function ccdPay(
     /** Reads our entry, to check our badge before a seller that asks for
      * one is paid. Needed with `buyer`. */
     readEntry?: EntryReader;
+    /** A transaction's status on our node, by hash: how `paid_tx` is read. */
+    status?: (txHash: string) => Promise<ItemStatus>;
   },
 ): Promise<CcdPayReport> {
   const { guard, node, schema, sender, sponsor, network, claim, buyer = null, readEntry } = deps;
@@ -635,25 +756,14 @@ export async function ccdPay(
     }
     const config = await guardConfig(node, schema);
     const from = requestFromChallenge(input.x402, config.registry, now, sponsor, network);
+    const { extensions, refusal } = await x402Extensions(input.x402, buyer, readEntry, network ?? TESTNET, guard, config);
+    if (input.paid_tx !== undefined) {
+      return claimPaid(input.paid_tx, from, extensions, refusal, { guard, schema, network, claim, status: deps.status });
+    }
     // Before anything is paid: a seller that wants a badge we can't show
     // would take the payment and refuse the resource.
-    const asked = (input.x402 as Record<string, unknown>).extensions;
-    let extensions = echoExtensions(asked, buyer);
-    const ask = buyerAsk(asked);
-    if (buyer !== null && ask !== null) {
-      if (readEntry === undefined) {
-        throw new Error("this tool can't read the registry, so it can't check its own badge");
-      }
-      const problems = await ownBadgeProblems(buyer, ask.registry, readEntry, network ?? TESTNET, guard, config);
-      if (problems.length > 0) {
-        if (ask.required) {
-          throw new Error(
-            `the seller sells only to agents with a badge, and ours doesn't hold (${problems.map(plain).join("; ")}): nothing was paid`,
-          );
-        }
-        // Asked for, not required: no badge rather than one that fails.
-        extensions = echoExtensions(asked, null);
-      }
+    if (refusal !== null) {
+      throw new Error(`${refusal}: nothing was paid`);
     }
     x402 = { resource: from.resource, accepted: from.accepted, extensions };
     request = from.request;
@@ -690,7 +800,7 @@ export async function ccdPay(
             const signature = await claim!(claimMessage(network ?? TESTNET, sent.tx_hash));
             r.text += `\nx402 PAYMENT-SIGNATURE ${paymentHeader(x402.resource, x402.accepted, sent.tx_hash, signature, x402.extensions)}`;
           } catch (e) {
-            r.text += `\nThe claim couldn't be signed (${plain((e as Error).message)}), so there is no PAYMENT-SIGNATURE: do not pay again.`;
+            r.text += `\nThe claim couldn't be signed (${plain((e as Error).message)}), so there is no PAYMENT-SIGNATURE: do not pay again. To try the claim again, call pay with this x402 challenge and paid_tx ${sent.tx_hash}.`;
           }
         }
         return r;
@@ -712,7 +822,9 @@ export const CCD_PAY_TOOL = {
     "holds the funds and decides: the answer is paid, refused, or pending (held for a human, " +
     "who approves the exact payment). It pays the registry's wallet for the payee's agent and " +
     "nothing else. Give either `x402` alone (the 402 challenge, as received) or `payee_agent`, " +
-    "`pay_to` and `amount`. This tool can do nothing else, and it cannot approve anything. " +
+    "`pay_to` and `amount`. After a held x402 payment is approved, give the same `x402` with " +
+    "`paid_tx`, the approval's transaction hash: that pays nothing again, and gives the " +
+    "PAYMENT-SIGNATURE. This tool can do nothing else, and it cannot approve anything. " +
     "After `unknown`, do not pay again before checking: the payment may have gone through.",
   inputSchema: {
     type: "object",
@@ -723,6 +835,13 @@ export const CCD_PAY_TOOL = {
           "An x402 version 2 PaymentRequired challenge, unchanged. Its `exact` CCD requirements " +
           "on Concordium testnet must name the payee in extra.agentRegistry and extra.agentTokenId. " +
           "When it's paid, the answer ends with the PAYMENT-SIGNATURE header to retry the request with.",
+      },
+      paid_tx: {
+        type: "string",
+        description:
+          "With x402 only: the hash of the transaction that already paid this challenge, such as " +
+          "the approver's approval of a held payment. Nothing is paid then: the tool checks that " +
+          "transaction on chain and answers with the PAYMENT-SIGNATURE.",
       },
       payee_agent: { type: "string", description: "The payee's token id in the registry, in decimal." },
       pay_to: { type: "string", description: "The payee agent's wallet, as the registry lists it." },

@@ -232,12 +232,13 @@ export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promi
     }
     buyer = { agentTokenId: settings.buyer.agentTokenId, card };
   }
+  const senderNode = grpcSenderNode(client);
   const sender = ccdSender({
     guard: settings.guard,
     agent: settings.agent,
     signer,
     sponsor: settings.sponsor,
-    node: grpcSenderNode(client),
+    node: senderNode,
     facilitator,
   });
   // Async, so input it can't read comes back as a rejection like the rest.
@@ -254,5 +255,7 @@ export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promi
       buyer,
       // Our entry, read as a seller reads it.
       readEntry: (registry, id) => agentEntry(client, registry, id),
+      // A payment made earlier (`paid_tx`), read from our own node.
+      status: (txHash) => senderNode.status(txHash),
     });
 }

@@ -563,6 +563,33 @@ test("x402 end to end: the tool pays, and our facilitator verifies and settles i
   assert.ok(!refused.text.includes("PAYMENT-SIGNATURE"));
 });
 
+test("x402 paid_tx end to end: a payment made earlier is read from our node, claimed without signing a transaction, and our facilitator honours the claim", async () => {
+  const resource = { url: "https://api.example.test/data" };
+  const accepted = { scheme: "exact", network: TESTNET, amount: "1500000", asset: "CCD", payTo: BOB, maxTimeoutSeconds: 60, extra: { feePayer: SPONSOR, agentRegistry: "<12802,0>", agentTokenId: "5" } };
+  const c = client({ events: [paidWith(challengeReference(2, resource, accepted))] });
+  const f = cosigning();
+  const run = await startCcdPay(settings, { client: c.client as never, schema, facilitator: f.facilitator, signer: agentSigner() });
+  const challenge = { x402Version: 2, resource, accepts: [accepted] };
+  const txHash = "e1".repeat(32);
+  // The node's first answer is "not final yet": nothing is claimed.
+  await assert.rejects(run({ x402: challenge, paid_tx: txHash }), /isn't final yet/);
+  const r = await run({ x402: challenge, paid_tx: txHash });
+  assert.equal(r.status, "paid", r.text);
+  assert.deepEqual(f.seen, [], "nothing went to the facilitator");
+  assert.ok(!c.calls.some((x) => x.startsWith("nonce")), "no transaction was signed");
+  const payment = JSON.parse(Buffer.from(/\nx402 PAYMENT-SIGNATURE ([A-Za-z0-9+/=]+)$/.exec(r.text)![1], "base64").toString("utf8"));
+  assert.equal(payment.payload.txHash, txHash);
+  // The claim is the agent's, so our facilitator settles it, once.
+  const node = { ...grpcSenderNode(c.client as never), accountInfo: (a: string) => c.client.getAccountInfo(AccountAddress.fromBase58(a)) as never };
+  const deps = { guard: settings.guard, registry: "<12802,0>", sponsor: SPONSOR, network: TESTNET, types: eventType(schema), agent: BOB, node };
+  const request = { x402Version: 2, paymentPayload: payment, paymentRequirements: accepted };
+  assert.deepEqual(await verifyPayment(request, deps), { isValid: true, payer: "<1,7>" });
+  const store = memoryStore();
+  assert.equal((await settlePayment(request, { ...deps, store })).success, true);
+  // Another price is another challenge, which that transaction didn't pay.
+  await assert.rejects(run({ x402: { ...challenge, accepts: [{ ...accepted, amount: "1500001" }] }, paid_tx: txHash }), /didn't pay this challenge: the guard paid another amount/);
+});
+
 test("the buyer's card is read at start: 1 byte to 64 KiB, or it doesn't start", async () => {
   const dir = mkdtempSync(join(tmpdir(), "csg-card-"));
   const f = cosigning().facilitator;

@@ -117,6 +117,8 @@ From step 3 on, nothing throws: every failure is an answer, because the payment 
 
 **The claim.** A guarded payment is final before the resource server sees it, so its hash is public: anyone watching the guard's `Paid` events who has fetched the same 402 (they are the same for everyone) can build the payload and settle it first, and the agent that paid gets "already settled". So the payload also carries `claim`, the agent's signature over `concordium-spend-guard/x402/claim/v1/<network>/<txHash>`, made with Concordium's account message signing (the SDK prefixes the account address and eight zero bytes, so it can never be a transaction). Only the holder of the agent's key can make it. The tool signs it for the address the node names for the account, so it holds whichever alias the guard was given. If signing fails after the payment, the report says so and that the agent must not pay again. An x402 challenge isn't paid at all by a tool that can't sign claims.
 
+**A payment made earlier: `paid_tx`.** A held x402 payment is paid later, by the approver's `approve`, so the `pay` call that asked for it ends `pending` with no `PAYMENT-SIGNATURE`. Its answer says what to do next: once it is approved, call `pay` again with the same `x402` challenge and `paid_tx`, the approval's transaction hash (`csg-approve` prints it). The same works for an earlier `pay` whose answer was lost (`unknown`) or whose claim couldn't be signed. Nothing is paid then. Before the agent's key signs a claim, the tool reads that transaction from our node and runs the checks our facilitator's `/verify` will run (`guardPaymentOf` and `paymentMismatch` in [`ccd-settle.ts`](../client/src/ccd-settle.ts)): final, under that hash, a `pay` or `approve` of this guard that made exactly one payment, and that payment is this challenge's payee, amount, agent and reference. Anything else is refused, saying why, and nothing is signed. So a claim is only ever signed for a payment the facilitator will honour, never for a hash someone merely hands the agent. A seller's badge request is answered as for a payment, except that a badge which no longer holds is a note in the answer, not a refusal: the money has already moved, and the seller refuses the resource, unsettled, until the badge holds again.
+
 **The buyer's badge.** A seller may sell only to verified agents. It says so with the x402 extension `concordium-buyer-badge`, whose `info` is `{ "required": true, "registry": "<12802,0>" }`. The tool echoes it, appending its agent's `agentTokenId` and its Agent Card's exact bytes as `card` (base64), and echoes every other extension unchanged, as x402 asks. With `required` and no card configured, it refuses before anything is paid, since the seller would take the payment and refuse the resource. It also refuses an extension without `info`, or one that already names a buyer.
 
 **It checks its own badge first**, as the seller will (`ownBadgeProblems` in [`ccd-pay.ts`](../client/src/ccd-pay.ts)), reading our entry fresh for every payment that asks, with the same reader the seller uses (`agentEntry`): the seller names the guard's registry; our entry there is `Active` and its `metadata_hash` is our card's; the card registers this agent in that registry, with one badge naming the entry's owner; and the card's guard is this guard, whose owner owns the entry and whose agent is the account the card names. A revoked entry, a card changed after anchoring, a new agent account after `setAgent`, an entry the registry can't answer for, or a seller checking another registry: with `required`, nothing is paid and the answer says why; without it, the extension goes back as it came, with no badge rather than one that fails. Before 1 Dec the tool paid first, and the seller then took the payment and refused the resource (403, unsettled).
@@ -212,6 +214,7 @@ The key comes from `CSG_APPROVER_KEY` (64 hex characters, removed from the envir
 - **An approval stops when the entry can't be read** (the registry is down, answers for another agent, or answers in a shape the guard's parser would refuse): nobody approves a payee they can't see. `reject` still works then, and `list` marks the entry unreadable.
 - **It dry-runs the approval as the approver** and goes on only if the guard would pay exactly this payment now. Otherwise it says why and stops: the guard would refuse it (the registry or the policy changed; `reject` drops it), it expired, the guard is paused, or the guard holds less than the amount (the request waits for a top-up).
 - **Nothing is signed until the person types the request number back**, at a terminal: the tool refuses input from a pipe. Then it dry-runs again, since the person may have taken minutes, and reads the registry entry again: if any field differs from what was shown, it stops. The guard checks only the wallet and the status when it pays, so a changed name or owner would otherwise pay unseen. Then it reads the key, and checks that the key is a key of the approver's account on chain before it signs. A change in the seconds between that last read and the transaction running is still possible; the guard would catch a new wallet or a revocation, but not a new name.
+- **After a paid approval it prints the transaction's hash for the agent.** The agent's `pay` tool takes it as `paid_tx` to claim an x402 payment it asked for (above); it checks the transaction itself, so a wrong hash is refused.
 - **It reads the outcome from the transaction's events**, from our own node, by our own hash: exactly one event about this request, `Paid` in `Approved` mode to its payee for its amount with its reference, or `Refused`, or `Expired`. Anything else is `unknown`. After the submission nothing throws: a lost answer is followed by hash until the transaction's expiry plus 30 seconds.
 - **Running it again is safe.** An approved entry is gone, so a second run finds no request. A run while the first is still pending stops, because the approver's earlier transaction isn't final.
 - **It signs**, unlike near-spend-guard's `nsg-approve`, which hands over to near CLI. Concordium has no CLI the demo can rely on to show a contract parameter, so the confirmation is ours. The key never reaches the agent's process.
@@ -279,7 +282,7 @@ It refuses to start on mainnet and unless the seller's entry is `Active` with a 
 CSG_NODE=grpc.testnet.concordium.com:20000 CSG_GUARD="<13159,0>" node client/bin/csg-record.ts --md > record.md
 ```
 
-Without `--md` it prints the record as JSON (format `concordium-spend-guard/record/v1`). It exits 0 when the record is complete, 2 when a check failed, 1 on an error. [`record/testnet.md`](record/testnet.md) and [`record/testnet.json`](record/testnet.json) are the testnet guard's, written on 30 Nov.
+Without `--md` it prints the record as JSON (format `concordium-spend-guard/record/v1`). It exits 0 when the record is complete, 2 when a check failed, 1 on an error. [`record/testnet.md`](record/testnet.md) and [`record/testnet.json`](record/testnet.json) are the testnet guard's, written on 2 Dec.
 
 **Where it reads from.** A Concordium node has no index by contract, so the transactions come from the wallet-proxy's history of each account that ever held a role in the guard: the owner, every agent and every approver its events name (`CSG_WALLET_PROXY` overrides the proxy the network's genesis picks). Every hash it lists is read again from our node, so the proxy can leave something out, but it can't put anything in. The checks then say whether anything was left out:
 
@@ -403,6 +406,31 @@ GET http://127.0.0.1:8403/report with PAYMENT-SIGNATURE: 200
 - The seller read agent 1552's entry from testnet's registry, checked the anchored card's bytes the buyer handed over against its `metadata_hash`, and checked guard `<13159,0>`, the payer, against the card: its owner owns the entry, and its agent is the account the card names. Then `/settle` took the hash once and the seller delivered: `delivered /report for 1000000 microCCD to agent 1552 through <13159,0>`.
 - On the same transaction, a fresh facilitator (nothing settled) refused the hash alone (`invalid_payload`) and a claim signed with the seller's key as the agent (`invalid_exact_concordium_guard_claim_invalid`), on `/verify` and `/settle`, and settled nothing.
 
+**A held x402 sale, approved, then claimed** (2 Dec). The same three processes, with the report at 2 CCD, above the 1 CCD approval threshold:
+
+```text
+GET http://127.0.0.1:8403/report: 402
+  asks 2000000 microCCD for agent 1491, paid to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+pay: pending
+  pending (AboveThreshold): request 9 waits for a human
+  ...
+  Once it is approved, call pay with this same x402 challenge and paid_tx set to the approval's transaction hash: ...
+  transaction 1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d
+
+$ csg-approve 9                      # typed 9 at the prompt
+Paid 2 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj (transaction f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660).
+If the agent asked with an x402 challenge, give it f2f563ad…4660: its pay tool takes it as paid_tx and answers with the PAYMENT-SIGNATURE.
+
+$ x402-buy.ts http://127.0.0.1:8403/report f2f563ad…4660
+pay (claiming f2f563ad…4660): paid
+  paid: request 9 was approved and paid, 2 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj (agent 1491); nothing was paid again
+GET http://127.0.0.1:8403/report with PAYMENT-SIGNATURE: 200
+  PAYMENT-RESPONSE {"success":true,"payer":"<13159,0>","transaction":"f2f563ad…4660",...}
+```
+
+- The held `pay` ([`1211e4b1…`](https://ccdexplorer.io/testnet/transaction/1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d)) and the approval ([`f2f563ad…`](https://ccdexplorer.io/testnet/transaction/f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660)) are request 9's two transactions in the [record](record/testnet.md). The claim itself sent nothing: our facilitator saw one `/sponsor` (the held `pay`), then the seller's `/verify` and `/settle` of the approval.
+- Given the held `pay`'s own hash, the tool refused: "is not one payment by the guard: the guard logged Held, not one payment". Given night 11's 1 CCD sale, it refused: "didn't pay this challenge: the guard paid another amount". Neither signed a claim or reached the facilitator.
+
 ## Running the tests
 
 ```sh
@@ -424,7 +452,7 @@ tools/clean scripts/ccd-test.sh --offline --locked
 
 - The guard binds a payment to the registry's wallet and status, not to the entry's name or owner. `csg-approve` re-reads the entry after the person answers, which narrows the gap to the seconds before the transaction runs. Closing it would mean the guard comparing a hash of the entry the approver saw, at the cost of a module redeploy.
 - The seller has no Agent Card yet. It gets one when the demo's endpoint is fixed, since the card names it; a card naming `127.0.0.1` would say nothing to anyone.
-- A held x402 payment that a person approves has no claim yet: the `pay` tool reports it pending, and nothing gives the agent a `PAYMENT-SIGNATURE` for the approval's transaction afterwards.
+- An approved x402 payment is claimed with the approval's hash, which the person passes on from `csg-approve`: the tool can't find it alone, since a node has no index by contract. Reading the approver's history from the wallet-proxy, as `csg-record` does, would remove that step.
 - A claim is one signature from the agent's account, so an agent account with more than one key or a threshold above one can't claim. Ours has one key.
 - `checkBadge` accepts only the badge as an extension. The badge page says verifiers also accept older cards with a top-level `concordium` object; we refuse those, since the page gives no shape for them.
 - A card with a key twice is read as `JSON.parse` reads it (the last one wins), and another parser may read the first. Every field the check relies on is compared with the chain, so a duplicate can't make it accept a claim the chain doesn't back.

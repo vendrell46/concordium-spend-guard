@@ -6,6 +6,13 @@
 //
 //   node client/deploy/x402-buy.ts http://127.0.0.1:8403/report
 //
+// A payment over the approval threshold comes back pending. Once the
+// approver has approved it (csg-approve prints the transaction's hash), run
+// it again with that hash: the tool then pays nothing, checks the approval
+// on chain and gives the PAYMENT-SIGNATURE (`paid_tx`):
+//
+//   node client/deploy/x402-buy.ts http://127.0.0.1:8403/report <hash>
+//
 // Settings are csg-pay-mcp's (CSG_NODE, CSG_GUARD, CSG_AGENT, CSG_AGENT_KEY,
 // CSG_SPONSOR, CSG_FACILITATOR_URL, and CSG_BUYER_AGENT with CSG_BUYER_CARD
 // for a seller that asks for a badge). The key is removed from the
@@ -24,8 +31,9 @@ const decode = (b64: string | null) => (b64 === null ? null : JSON.parse(Buffer.
 try {
   const url = process.argv[2];
   if (url === undefined || !/^https?:\/\//.test(url)) {
-    throw new Error("usage: x402-buy.ts <resource URL>");
+    throw new Error("usage: x402-buy.ts <resource URL> [<hash of the transaction that paid it>]");
   }
+  const paidTx = process.argv[3];
   const settings = readSettings(process.env);
   delete process.env.CSG_AGENT_KEY;
   const { host, port, tls } = settings.node;
@@ -44,8 +52,8 @@ try {
   say(`  asks ${accepted.amount} microCCD for agent ${accepted.extra.agentTokenId}, paid to ${accepted.payTo}`);
   say(`  buyer badge: ${challenge.extensions?.["concordium-buyer-badge"] ? "required" : "not asked"}`);
 
-  const report = await run({ x402: challenge });
-  say(`pay: ${report.status}`);
+  const report = await run(paidTx === undefined ? { x402: challenge } : { x402: challenge, paid_tx: paidTx });
+  say(`pay${paidTx === undefined ? "" : ` (claiming ${paidTx})`}: ${report.status}`);
   for (const line of report.text.split("\n")) {
     say(`  ${line.startsWith("x402 PAYMENT-SIGNATURE ") ? "x402 PAYMENT-SIGNATURE <base64>" : line}`);
   }

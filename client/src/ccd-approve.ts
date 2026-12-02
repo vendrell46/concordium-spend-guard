@@ -665,6 +665,11 @@ function report(
   switch (end.kind) {
     case "paid":
       out(`Paid ${ccd(end.amount)} to ${end.payTo}${tx}.`);
+      if (outcome.tx_hash !== null) {
+        // The agent can't find the approval on its own: a node has no
+        // index by contract. Its pay tool checks the hash before claiming.
+        out(`If the agent asked with an x402 challenge, give it ${outcome.tx_hash}: its pay tool takes it as paid_tx and answers with the PAYMENT-SIGNATURE.`);
+      }
       return true;
     case "refused":
       out(`Refused by the guard at approval (${end.reason}), and dropped. Nothing was paid${tx}.`);
