@@ -54,11 +54,23 @@
     {
       "step": "csg-approve 9: paid 2 CCD to agent 1491; the buyer claimed it with paid_tx",
       "hash": "f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660"
+    },
+    {
+      "step": "anchor the seller's card",
+      "hash": "1041bbc1942d3f6f8c6adfc6bf595ee5874167cf95cea90ecd57483ea504b792"
+    },
+    {
+      "step": "x402: buyer 1552 buys the report from the server agent 1491's anchored card lists, after two look-alikes were refused unsigned",
+      "hash": "558aefc72939f8f415bdc49a0aaa08e947d5dcabbdaeca7ffc75518120386ae2"
     }
   ],
   "buyerAgent": "1552",
   "buyerCard": {
     "uri": "https://raw.githubusercontent.com/vendrell46/concordium-spend-guard/3256471c79b77f5beb1b261826ec6520bb289393/concordium/agents/buyer.json",
     "sha256": "8a14ea1d8cea43d2f0bb935f062cb5632d60d618a9f94333f775807e26817374"
+  },
+  "sellerCard": {
+    "uri": "https://raw.githubusercontent.com/vendrell46/concordium-spend-guard/ec1a1ad38d6eed77cb42e38c97fbb1dfc5b06e05/concordium/agents/seller.json",
+    "sha256": "04aab6ed55d31b7f49897631fe8b4eae4bd8eee423922dcd87ab13d46992dd39"
   }
 }

@@ -391,6 +391,9 @@ test("the committed seller card is the testnet world's, byte for byte, and lists
   assert.deepEqual(checkBadge(entry, bytes, { network: w.network, registry: { index: 12802n, subindex: 0n }, agentId: 1491n }).problems, []);
   assert.notDeepEqual(checkBadge({ ...entry, owner: w.roles.owner }, bytes, { network: w.network, registry: { index: 12802n, subindex: 0n }, agentId: 1491n }).problems, []);
   assert.throws(() => sellerInput({ ...w, sellerAgent: null }), /no seller agent yet/);
+  // Anchored on 3 Dec at the commit that added it.
+  assert.equal(w.sellerCard?.sha256, createHash("sha256").update(bytes).digest("hex"), "the anchored hash is this file's");
+  assert.match(w.sellerCard?.uri ?? "", /^https:\/\/raw\.githubusercontent\.com\/vendrell46\/concordium-spend-guard\/[0-9a-f]{40}\/concordium\/agents\/seller\.json$/);
 });
 
 test("the seller's card is anchored from its own entry, read back as a buyer checks it, and once", async () => {

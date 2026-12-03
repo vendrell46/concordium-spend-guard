@@ -450,6 +450,24 @@ GET http://127.0.0.1:8403/report with PAYMENT-SIGNATURE: 200
 - The held `pay` ([`1211e4b1…`](https://ccdexplorer.io/testnet/transaction/1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d)) and the approval ([`f2f563ad…`](https://ccdexplorer.io/testnet/transaction/f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660)) are request 9's two transactions in the [record](record/testnet.md). The claim itself sent nothing: our facilitator saw one `/sponsor` (the held `pay`), then the seller's `/verify` and `/settle` of the approval.
 - Given the held `pay`'s own hash, the tool refused: "is not one payment by the guard: the guard logged Held, not one payment". Given night 11's 1 CCD sale, it refused: "didn't pay this challenge: the guard paid another amount". Neither signed a claim or reached the facilitator.
 
+**The seller's card, and two look-alikes** (3 Dec). The seller anchored its card from its own key: `ccd-testnet.ts anchor-seller`, `setAgentURI` with the card at commit `ec1a1ad`, `metadata_hash` `04aab6ed…dd39` ([`1041bbc1…`](https://ccdexplorer.io/testnet/transaction/1041bbc1942d3f6f8c6adfc6bf595ee5874167cf95cea90ecd57483ea504b792)), read back and checked as a buyer checks it. Then the same three processes, and two look-alikes on this machine in front of the real seller: one on port 8404 passing on its 402 unchanged, one on 8405 rewriting the resource's URL to its own:
+
+```text
+GET http://127.0.0.1:8404/report: 402
+  payee card: shown; resource http://127.0.0.1:8403/report
+x402-buy: the payee's card doesn't back this server (the 402 from http://127.0.0.1:8404 sells a resource at http://127.0.0.1:8403/report): nothing was paid
+GET http://127.0.0.1:8405/report: 402
+  payee card: shown; resource http://127.0.0.1:8405/report
+x402-buy: the payee's card doesn't back this server (agent 1491's card lists http://127.0.0.1:8403, not http://127.0.0.1:8405): nothing was paid
+GET http://127.0.0.1:8403/report: 402
+  payee card: shown; resource http://127.0.0.1:8403/report
+pay: paid
+  paid: 1 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj (agent 1491) (request 10)
+GET http://127.0.0.1:8403/report with PAYMENT-SIGNATURE: 200
+```
+
+- The look-alikes were refused by the tool before anything was signed; our facilitator saw one `/sponsor` all run, the real seller's ([`558aefc7…`](https://ccdexplorer.io/testnet/transaction/558aefc72939f8f415bdc49a0aaa08e947d5dcabbdaeca7ffc75518120386ae2), request 10 in the [record](record/testnet.md)). They never reached the guard, so the record doesn't show them.
+
 ## Running the tests
 
 ```sh

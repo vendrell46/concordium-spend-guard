@@ -39,7 +39,7 @@ Each of these, with every rule it follows, is in [concordium/README.md](concordi
 
 ## On testnet
 
-The guard `<13159,0>` has run on testnet since 25 Nov ([module `74272289…8b9f`](concordium/README.md#on-testnet), the file the deployable tests ran on). Its policy: up to 1 CCD pays at once, up to 5 CCD waits for the owner, more is refused, and 20 CCD a day. The payee is the demo seller, agent 1491 in testnet's registry `<12802,0>`. The buyer is our own agent, 1552, registered by the owner with an Agent Card anchored by its hash.
+The guard `<13159,0>` has run on testnet since 25 Nov ([module `74272289…8b9f`](concordium/README.md#on-testnet), the file the deployable tests ran on). Its policy: up to 1 CCD pays at once, up to 5 CCD waits for the owner, more is refused, and 20 CCD a day. The payee is the demo seller, agent 1491 in testnet's registry `<12802,0>`. The buyer is our own agent, 1552, registered by the owner with an Agent Card anchored by its hash. Since 3 Dec the seller's own card is anchored too ([`1041bbc1…`](https://ccdexplorer.io/testnet/transaction/1041bbc1942d3f6f8c6adfc6bf595ee5874167cf95cea90ecd57483ea504b792)), listing the one server that sells for it.
 
 | | Outcome | Transaction |
 | --- | --- | --- |
@@ -53,10 +53,12 @@ The guard `<13159,0>` has run on testnet since 25 Nov ([module `74272289…8b9f`
 | x402: buyer 1552 buys seller 1491's report | paid 1 CCD; the seller checked the buyer's badge, then settled once and delivered | [`95a1141a…`](https://ccdexplorer.io/testnet/transaction/95a1141a9f2356d983ebd2b6c6fb81eec2b3701df48036f3d0869f7d422a633b) |
 | x402: the same report at 2 CCD | held for the owner, `AboveThreshold` | [`1211e4b1…`](https://ccdexplorer.io/testnet/transaction/1211e4b1ed7d4a272119220784cef1331d9a4d35d5eb3786c01440ec73b03c2d) |
 | `csg-approve 9`, then the buyer's `pay` with `paid_tx` | paid 2 CCD; the tool read the approval from the chain, checked it paid this challenge, and claimed it without paying again; the seller settled once and delivered | [`f2f563ad…`](https://ccdexplorer.io/testnet/transaction/f2f563adf37bd84800f5f8ca67452b3f4bc28b5944690fae350ece4daf554660) |
+| x402: the report through two look-alike servers, one passing on the seller's 402 and one claiming the resource as its own | both refused by the tool before anything was signed: the 402 came from another origin than its resource's, and the seller's anchored card lists another server | none |
+| x402: the report from the seller itself | paid 1 CCD; its card, shown in the 402, hashes to its entry's and lists the server asked | [`558aefc7…`](https://ccdexplorer.io/testnet/transaction/558aefc72939f8f415bdc49a0aaa08e947d5dcabbdaeca7ffc75518120386ae2) |
 
 The agent paid no fees: every `pay` was sponsored. A paying `pay` uses about 2,140 NRG, about 17.7 test CCD of the sponsor's.
 
-**The record.** [`concordium/record/testnet.md`](concordium/record/testnet.md) is the guard's whole history as `csg-record` read it on 2 Dec, through block 51,559,377: 10 requests and 16 events, each with its transaction, block, time and sender. It is **complete**: every transaction its roles sent is accounted for by their nonces, request ids run from 0 to 9 with each decided once, what waits is the guard's queue, 50 CCD in less 8.5 CCD paid is the 41.5 CCD the guard holds, and the rules the events leave are the guard's. The same file maps the record onto Article 12(3) of the EU AI Act (period of use, reference database, input, the people who verified), as record keeping in that style.
+**The record.** [`concordium/record/testnet.md`](concordium/record/testnet.md) is the guard's whole history as `csg-record` read it on 3 Dec, through block 51,602,810: 11 requests and 17 events, each with its transaction, block, time and sender. It is **complete**: every transaction its roles sent is accounted for by their nonces, request ids run from 0 to 10 with each decided once, what waits is the guard's queue, 50 CCD in less 9.5 CCD paid is the 40.5 CCD the guard holds, and the rules the events leave are the guard's. The two look-alikes of 3 Dec were refused by the tool before anything was signed, so they never reached the guard and aren't in its record. The same file maps the record onto Article 12(3) of the EU AI Act (period of use, reference database, input, the people who verified), as record keeping in that style.
 
 ## Why the limits hold
 
@@ -66,7 +68,7 @@ The agent paid no fees: every `pay` was sponsored. A paying `pay` uses about 2,1
 - **It pays the server the agent asked, not a look-alike.** The registry is open, so a look-alike server can name the real seller's agent, or show the real seller's card under an agent of its own. The tool pays an x402 challenge only when the payee's card, whose hash is anchored in its entry, registers that agent and lists the origin the agent requested: the 402 is the server's word and the card is the agent owner's, and each must name the other. It is the x402 Agent Safety Bench's "borrowed badge" and "changed card", refused before anything is signed.
 - **A person approves one exact payment.** The approval carries the full payload, and its hash is the one the agent's tool printed when the guard held it. If anything differs, the guard refuses (`PayloadMismatch`).
 - **Only the agent can claim its x402 payment.** A guarded payment is final before the seller sees it, so its hash is public. The x402 payload carries the agent's signature over the hash as well, so someone watching the chain can't settle it first. A payment held for a person is claimed the same way once approved: given the approval's hash, the tool reads that transaction from our node and runs the facilitator's own checks before the agent's key signs anything.
-- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 80 mutants of the guard and 840 of the Concordium client, each caught when it was last run.
+- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 80 mutants of the guard and 889 of the Concordium client, each caught when it was last run.
 
 ## Who it's for
 
