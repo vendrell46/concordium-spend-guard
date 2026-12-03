@@ -24,6 +24,7 @@ import {
   heldRequest,
   TX_EXPIRY_S,
   parseCcdPayInput,
+  payeeCardProblems,
 } from "../src/ccd-pay.ts";
 import { serve } from "../src/mcp.ts";
 import {
@@ -41,8 +42,8 @@ import {
 } from "@concordium/web-sdk";
 import type { ItemStatus } from "../src/ccd-send.ts";
 
-import { BUYER_EXTENSION, TESTNET, challengeReference, claimMessage } from "../src/ccd-x402.ts";
-import { TESTNET_CIS8, cardBytes, cardHash } from "../src/ccd-card.ts";
+import { BUYER_EXTENSION, PAYEE_EXTENSION, TESTNET, challengeReference, claimMessage, payeeExtension, requestFromChallenge } from "../src/ccd-x402.ts";
+import { TESTNET_CIS8, cardBytes, cardHash, cardOrigins, sellerCardBytes, webOrigin } from "../src/ccd-card.ts";
 import type { AgentEntry } from "../src/ccd-registry.ts";
 import type { GuardAddress } from "../src/ccd-node.ts";
 
@@ -243,12 +244,19 @@ test("a held request answered for another id, or not exactly, is refused", async
 
 // ---- Input -----------------------------------------------------------------
 
-test("pay takes an x402 challenge alone, or a payment field by field", () => {
+test("pay takes an x402 challenge with the URL that answered, or a payment field by field", () => {
   assert.deepEqual(parseCcdPayInput({ x402: { any: 1 } }), { x402: { any: 1 } });
-  assert.throws(() => parseCcdPayInput({ x402: {}, amount: "1" }), /comes alone, or with paid_tx/);
-  // A payment made earlier, to claim: x402 and the transaction's hash.
+  assert.deepEqual(parseCcdPayInput({ x402: { any: 1 }, url: "https://a.test/x" }), { x402: { any: 1 }, url: "https://a.test/x" });
+  assert.throws(() => parseCcdPayInput({ x402: {}, amount: "1" }), /comes with url, or with paid_tx/);
+  for (const url of [5, null, {}, `https://a.test/${"x".repeat(2040)}`]) {
+    assert.throws(() => parseCcdPayInput({ x402: {}, url }), /url must be the URL that answered/, String(url));
+  }
+  assert.doesNotThrow(() => parseCcdPayInput({ x402: {}, url: `https://a.test/${"x".repeat(2032)}` }));
+  // A payment made earlier, to claim: x402 and the transaction's hash. The
+  // URL is read only to pay.
   assert.deepEqual(parseCcdPayInput({ x402: { any: 1 }, paid_tx: HASH }), { x402: { any: 1 }, paid_tx: HASH });
-  assert.throws(() => parseCcdPayInput({ x402: {}, paid_tx: HASH, amount: "1" }), /comes alone, or with paid_tx/);
+  assert.deepEqual(parseCcdPayInput({ x402: { any: 1 }, paid_tx: HASH, url: "https://a.test" }), { x402: { any: 1 }, paid_tx: HASH });
+  assert.throws(() => parseCcdPayInput({ x402: {}, paid_tx: HASH, amount: "1" }), /comes with url, or with paid_tx/);
   for (const paid_tx of ["CD".repeat(32), "cd".repeat(31), `${"cd".repeat(32)}0`, 5, null, ""]) {
     assert.throws(() => parseCcdPayInput({ x402: {}, paid_tx }), /paid_tx must be a transaction hash/, String(paid_tx));
   }
@@ -548,7 +556,7 @@ test("the MCP server serves the Concordium tool under its own name", async () =>
   assert.deepEqual(replies[1].result.tools, [CCD_PAY_TOOL]);
   assert.deepEqual(replies[2].result, { content: [{ type: "text", text: "held" }], isError: false });
   assert.equal(CCD_PAY_TOOL.inputSchema.additionalProperties, false);
-  assert.deepEqual(Object.keys(CCD_PAY_TOOL.inputSchema.properties), ["x402", "paid_tx", "payee_agent", "pay_to", "amount", "reference", "expires_in_s"]);
+  assert.deepEqual(Object.keys(CCD_PAY_TOOL.inputSchema.properties), ["x402", "url", "paid_tx", "payee_agent", "pay_to", "amount", "reference", "expires_in_s"]);
 });
 
 // ---- x402: the claim and the buyer's badge ----------------------------------
@@ -1015,4 +1023,154 @@ test("x402: a payment held for a human says how to claim it once approved; a dir
   assert.deepEqual(claims, []);
   const d = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [held], tx_hash: HASH }).sender });
   assert.doesNotMatch(d.text, /paid_tx/);
+});
+
+// ---- x402: the payee's card binds the server --------------------------------
+
+/** The payee's card for agent `id`, owned by BOB, listing `url`. */
+function payeeCard(over: { id?: bigint; url?: string; owner?: string } = {}) {
+  return sellerCardBytes({
+    network: TESTNET,
+    registry: REGISTRY,
+    cis8: TESTNET_CIS8,
+    agentId: over.id ?? 5n,
+    owner: over.owner ?? BOB,
+    url: over.url ?? "https://api.example.test",
+    name: "test seller",
+    description: "",
+    version: "1",
+  });
+}
+
+/** The payee's entry, anchoring `card`. */
+function payeeEntry(card: Uint8Array, over: Partial<AgentEntry> = {}): AgentEntry {
+  return { ...ourEntry(card), tokenId: 5n, owner: BOB, wallet: BOB, ...over };
+}
+
+/** A registry with one entry per agent. */
+function readerOf(entries: Map<bigint, AgentEntry | Error>) {
+  const asked: string[] = [];
+  return {
+    asked,
+    readEntry: async (registry: GuardAddress, id: bigint) => {
+      asked.push(`<${registry.index},${registry.subindex}> ${id}`);
+      const e = entries.get(id);
+      if (e instanceof Error) throw e;
+      return e ?? null;
+    },
+  };
+}
+
+/** The test challenge, carrying `card` as agent `shown`'s. */
+function withCard(card: Uint8Array, shown = 5n, over: Record<string, unknown> = {}) {
+  return { ...x402Challenge(over), extensions: payeeExtension(shown, card) };
+}
+
+test("the seller's card lists its origin; origins are https, or http on this machine", () => {
+  const card = JSON.parse(Buffer.from(payeeCard()).toString("utf8"));
+  assert.deepEqual(card.services, [{ name: "web", endpoint: "https://api.example.test/" }]);
+  assert.deepEqual(cardOrigins(card), ["https://api.example.test"]);
+  assert.deepEqual(cardOrigins({ services: [{ endpoint: "http://api.example.test/" }, { endpoint: 5 }, "x", { endpoint: "http://[::1]:9/" }] }), ["http://[::1]:9"]);
+  assert.deepEqual(cardOrigins({}), []);
+  assert.equal(webOrigin("https://API.example.test:443/a?b#c"), "https://api.example.test");
+  assert.equal(webOrigin("https://api.example.test:8443/"), "https://api.example.test:8443");
+  for (const local of ["http://127.0.0.1:8403/report", "http://localhost:1/", "http://[::1]:2/"]) {
+    assert.notEqual(webOrigin(local), null, local);
+  }
+  for (const bad of ["http://api.example.test/", "http://127.0.0.2/", "ftp://a.test/", "https://u:p@a.test/", "https://u@a.test/", "not a url", "data:text/plain,x"]) {
+    assert.equal(webOrigin(bad), null, bad);
+  }
+  assert.throws(() => payeeCard({ url: "http://api.example.test" }), /https, or http on this machine/);
+});
+
+test("x402: the payee's card must back the server that answered, before anything is paid", async () => {
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const card = payeeCard();
+  const deps = (readEntry: ReturnType<typeof readerOf>["readEntry"], s = sender(new Error("must not be called"))) => ({
+    guard: GUARD, node, schema, sponsor: ALICE, sender: s.sender, claim, readEntry, checkPayee: true,
+  });
+  const honest = readerOf(new Map([[5n, payeeEntry(card)]]));
+  const c = withCard(card);
+  const r = await ccdPay({ x402: c, url: "https://api.example.test/data?q=1" }, deps(honest.readEntry, sender({ kind: "final", events: [paidFor(c)], tx_hash: HASH })));
+  assert.equal(r.status, "paid", r.text);
+  assert.deepEqual(honest.asked, ["<12802,0> 5"], "the payee's entry, read from the guard's registry");
+  // The seller's card isn't sent back: the seller has it.
+  assert.equal(headerOf(r.text).extensions, undefined);
+  const ext = withCard(card);
+  (ext.extensions as Record<string, unknown>).bazaar = { info: {} };
+  const echoed = await ccdPay({ x402: ext, url: "https://api.example.test/data" }, deps(honest.readEntry, sender({ kind: "final", events: [paidFor(ext)], tx_hash: HASH })));
+  assert.deepEqual(Object.keys(headerOf(echoed.text).extensions as object), ["bazaar"]);
+
+  // A look-alike at its own origin, naming the real agent and its wallet:
+  // the guard would pay the real seller, for nothing.
+  const lookalike = readerOf(new Map([[5n, payeeEntry(card)]]));
+  // The bench's borrowed badge: a look-alike's own agent 6, its entry
+  // anchoring the real seller's card.
+  const borrowed = readerOf(new Map([[6n, payeeEntry(card, { tokenId: 6n, owner: ALICE, wallet: ALICE })]]));
+  // The bench's changed card: the bytes shown aren't the ones anchored.
+  const changed = readerOf(new Map([[5n, payeeEntry(payeeCard({ url: "https://old.example.test" }))]]));
+  const cases: [string, unknown, string | undefined, ReturnType<typeof readerOf>, RegExp][] = [
+    ["no url", c, undefined, honest, /give url, the URL that answered with this 402/],
+    ["a look-alike naming the real agent", c, "https://api-example.test/data", lookalike, /the 402 from https:\/\/api-example\.test sells a resource at https:\/\/api\.example\.test\/data/],
+    ["a look-alike that also claims the real resource url", withCard(card), "https://lookalike.test/data", lookalike, /the 402 from https:\/\/lookalike\.test sells a resource/],
+    ["a look-alike at its own resource url", { ...withCard(card), resource: { url: "https://lookalike.test/data" } }, "https://lookalike.test/data", lookalike, /agent 5's card lists https:\/\/api\.example\.test, not https:\/\/lookalike\.test/],
+    ["a borrowed badge", { ...withCard(card, 6n, { payTo: ALICE, extra: { feePayer: ALICE, agentRegistry: "<12802,0>", agentTokenId: "6" } }) }, "https://api.example.test/data", borrowed, /agent 6: the card has 0 registrations as agent 6/],
+    ["a card changed after anchoring", c, "https://api.example.test/data", changed, /agent 5: the card's SHA-256 is/],
+    ["a revoked payee", c, "https://api.example.test/data", readerOf(new Map([[5n, payeeEntry(card, { status: "Revoked" })]])), /agent 5: the entry is revoked/],
+    ["an unregistered payee", c, "https://api.example.test/data", readerOf(new Map()), /agent 5: agent 5 isn't registered/],
+    ["an unreadable entry", c, "https://api.example.test/data", readerOf(new Map([[5n, new Error("node down")]])), /agent 5's entry couldn't be read: node down/],
+    ["no card", x402Challenge(), "https://api.example.test/data", honest, /carries no concordium-payee-card extension/],
+    ["another agent's card", withCard(card, 7n), "https://api.example.test/data", honest, /the 402 pays agent 5 and shows agent 7's card/],
+    ["plain http elsewhere", { ...withCard(card), resource: { url: "http://api.example.test/data" } }, "http://api.example.test/data", honest, /isn't https, or http on this machine/],
+    ["not base64", { ...c, extensions: { [PAYEE_EXTENSION]: { info: { agentTokenId: "5", card: "a b" } } } }, "https://api.example.test/data", honest, /card isn't base64/],
+  ];
+  for (const [name, challenge, url, registry, why] of cases) {
+    const none = sender(new Error("must not be called"));
+    await assert.rejects(
+      ccdPay(url === undefined ? { x402: challenge } : { x402: challenge, url }, deps(registry.readEntry, none)),
+      (e: Error) => {
+        assert.match(e.message, why, name);
+        assert.match(e.message, /nothing was paid/i, name);
+        return true;
+      },
+      name,
+    );
+    assert.deepEqual(none.sent, [], name);
+  }
+  // Without readEntry the check can't run, so nothing is paid.
+  await assert.rejects(
+    ccdPay({ x402: c, url: "https://api.example.test/data" }, { ...deps(honest.readEntry), readEntry: undefined }),
+    /can't read the registry, so it can't check the payee's card/,
+  );
+  // On this machine, over http, as in the demo.
+  const local = payeeCard({ url: "http://127.0.0.1:8403" });
+  const lc = { ...withCard(local), resource: { url: "http://127.0.0.1:8403/report" } };
+  const l = await ccdPay({ x402: lc, url: "http://127.0.0.1:8403/report" }, deps(readerOf(new Map([[5n, payeeEntry(local)]])).readEntry, sender({ kind: "final", events: [paidFor(lc)], tx_hash: HASH })));
+  assert.equal(l.status, "paid", l.text);
+  // The seller's quotes come back escaped.
+  const quoted = { ...withCard(card), resource: { url: "https://lookalike.test/\u202edata" } };
+  await assert.rejects(ccdPay({ x402: quoted, url: "https://api.example.test/" }, deps(honest.readEntry)), (e: Error) => !/\u202e/.test(e.message));
+});
+
+test("payeeCardProblems lists every problem of a card that fails as a badge", async () => {
+  const card = payeeCard();
+  const config = { registry: REGISTRY } as never;
+  const from = requestFromChallenge(withCard(card), REGISTRY, 0, ALICE, TESTNET);
+  const problems = await payeeCardProblems(
+    "https://api.example.test/x",
+    withCard(card),
+    from,
+    readerOf(new Map([[5n, payeeEntry(card, { status: "Revoked", agentUri: null })]])).readEntry,
+    TESTNET,
+    config,
+  );
+  assert.deepEqual(problems, ["agent 5: the entry is revoked", "agent 5: the entry has no agent_uri"]);
+  assert.deepEqual(await payeeCardProblems("https://api.example.test/x", withCard(card), from, readerOf(new Map([[5n, payeeEntry(card)]])).readEntry, TESTNET, config), []);
+  // A card with no services lists no server.
+  const buyer = ourCard();
+  const fromBuyer = requestFromChallenge(withCard(buyer, 1552n, { extra: { feePayer: ALICE, agentRegistry: "<12802,0>", agentTokenId: "1552" } }), REGISTRY, 0, ALICE, TESTNET);
+  assert.deepEqual(
+    await payeeCardProblems("https://api.example.test/x", withCard(buyer, 1552n), fromBuyer, readerOf(new Map([[1552n, ourEntry(buyer)]])).readEntry, TESTNET, config),
+    ["agent 1552's card lists no server, not https://api.example.test"],
+  );
 });

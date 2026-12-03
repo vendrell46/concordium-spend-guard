@@ -78,6 +78,8 @@ export interface World {
   /** Where the buyer's card is served, and its SHA-256 (the entry's
    * `metadata_hash`). */
   buyerCard?: { uri: string; sha256: string } | null;
+  /** Where the seller's card is served, and its SHA-256 in hex, once anchored. */
+  sellerCard?: { uri: string; sha256: string } | null;
   txs: { step: string; hash: string }[];
 }
 

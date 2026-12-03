@@ -2,8 +2,11 @@
 // The demo's resource server: sells one report as agent CSG_SELLER_AGENT,
 // paid through the guard and checked by our facilitator. Settings come from
 // the environment (client/src/ccd-seller.ts lists them). It won't start on
-// mainnet, or unless the seller's registry entry is Active with a wallet.
+// mainnet, or unless the seller's registry entry is Active with a wallet and
+// anchors the card at CSG_SELLER_CARD, which lists CSG_SELLER_URL.
 // The settle token is removed from the environment once read.
+
+import { readFile } from "node:fs/promises";
 
 import { ConcordiumGRPCNodeClient, credentials } from "@concordium/web-sdk/nodejs";
 
@@ -26,7 +29,8 @@ try {
     { timeout: 15_000 },
   );
   const chain = grpcSellerChain(client, loadSchema());
-  const s = await startSeller(settings, { client, chain });
+  const card = new Uint8Array(await readFile(settings.cardFile));
+  const s = await startSeller(settings, { client, chain, card });
   const facilitator = httpSellerFacilitator(settings.facilitatorUrl, settings.settleToken);
   const server = sellerServer(seller(s, { chain, facilitator, log }), log);
   server.on("error", (e) => {

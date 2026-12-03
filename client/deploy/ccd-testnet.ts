@@ -66,8 +66,8 @@ import {
   addressText,
   deployWorld,
 } from "../src/ccd-deploy.ts";
-import { type BuyerChain, anchorBuyerCard, buyerInput, registerBuyer } from "../src/ccd-buyer.ts";
-import { cardBytes } from "../src/ccd-card.ts";
+import { type BuyerChain, anchorBuyerCard, anchorSellerCard, buyerInput, registerBuyer, sellerInput } from "../src/ccd-buyer.ts";
+import { cardBytes, sellerCardBytes } from "../src/ccd-card.ts";
 import { CONTRACT, accountJson, loadSchema } from "../src/ccd-guard.ts";
 import { type GuardAddress, grpcGuardNode, registryAgentOf } from "../src/ccd-node.ts";
 import { AGENT_NOT_FOUND, parseAgentOf } from "../src/ccd-registry.ts";
@@ -380,7 +380,7 @@ function grpcChains(
         registry,
         "setAgentURI",
         { token_id: le.toString("hex"), agent_uri: { Some: [uri] }, metadata_hash: { Some: [[...hash]] } },
-        "anchor the buyer's card",
+        "anchor the card",
       );
       return tx;
     },
@@ -408,13 +408,15 @@ const USAGE = [
   "       node client/deploy/ccd-testnet.ts buyer <dir>",
   "       node client/deploy/ccd-testnet.ts card <dir> > <card.json>",
   "       node client/deploy/ccd-testnet.ts anchor <dir> <card.json> <uri>",
+  "       node client/deploy/ccd-testnet.ts seller-card <dir> > <seller.json>",
+  "       node client/deploy/ccd-testnet.ts anchor-seller <dir> <seller.json> <uri>",
 ].join("\n");
 
 const args = process.argv.slice(2);
-const command = ["buyer", "card", "anchor"].includes(args[0] ?? "") ? args[0] : "world";
+const command = ["buyer", "card", "anchor", "seller-card", "anchor-seller"].includes(args[0] ?? "") ? args[0] : "world";
 const [modulePath, dir] = command === "world" ? args : [null, args[1]];
 try {
-  const want = { world: 2, buyer: 2, card: 2, anchor: 4 }[command];
+  const want = { world: 2, buyer: 2, card: 2, anchor: 4, "seller-card": 2, "anchor-seller": 4 }[command];
   if (args.length !== want || dir === undefined) {
     throw new Error(USAGE);
   }
@@ -436,6 +438,15 @@ try {
   if (command === "card") {
     if (world === null) throw new Error(`${worldFile} is missing: deploy the world first`);
     process.stdout.write(cardBytes(buyerInput(world)));
+  } else if (command === "seller-card") {
+    if (world === null) throw new Error(`${worldFile} is missing: deploy the world first`);
+    process.stdout.write(sellerCardBytes(sellerInput(world)));
+  } else if (command === "anchor-seller") {
+    if (world === null) throw new Error(`${worldFile} is missing: deploy the world first`);
+    // Only the seller's key is read: the seller owns its entry.
+    const chain = grpcChains(testnetClient(), roleKey(dir, "seller"), null, loadSchema()).buyer;
+    const out = await anchorSellerCard({ chain, roles, world, save, log }, args[3], readFileSync(args[2]));
+    console.log(JSON.stringify(out, null, 2));
   } else if (command === "world") {
     const owner = roleKey(dir, "owner");
     const seller = roleKey(dir, "seller");

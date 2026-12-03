@@ -7,9 +7,13 @@ import { MAX_EXPIRY_MS } from "../src/ccd-guard.ts";
 import {
   MAINNET,
   MAX_TIMEOUT_S,
+  PAYEE_EXTENSION,
   TESTNET,
   canonicalJson,
   challengeReference,
+  echoExtensions,
+  payeeCardOf,
+  payeeExtension,
   registryJson,
   requestFromChallenge,
 } from "../src/ccd-x402.ts";
@@ -220,4 +224,37 @@ test("a challenge that isn't one is refused", () => {
 test("registries are written as Concordium writes a contract address", () => {
   assert.equal(registryJson(REGISTRY), "<12802,0>");
   assert.equal(registryJson({ index: 1n, subindex: 7n }), "<1,7>");
+});
+
+test("the payee-card extension: read strictly, at most a card's size, and never echoed", () => {
+  const card = new Uint8Array([123, 125]);
+  const ext = payeeExtension(1491n, card);
+  assert.deepEqual(payeeCardOf(ext), { agentTokenId: "1491", card });
+  const info = (over: Record<string, unknown>) => ({ [PAYEE_EXTENSION]: { info: { agentTokenId: "1491", card: "e30=", ...over } } });
+  const bad: [unknown, RegExp][] = [
+    [undefined, /carries no concordium-payee-card extension/],
+    [{}, /carries no concordium-payee-card extension/],
+    [[], /carries no/],
+    [{ [PAYEE_EXTENSION]: {} }, /has no info/],
+    [{ [PAYEE_EXTENSION]: { info: [] } }, /has no info/],
+    [info({ agentTokenId: 1491 }), /names no agent in decimal/],
+    [info({ agentTokenId: "01491" }), /names no agent in decimal/],
+    [info({ agentTokenId: "1".repeat(21) }), /names no agent in decimal/],
+    [info({ card: 5 }), /no card of at most 65536 bytes/],
+    [info({ card: "A".repeat(4 * Math.ceil(65_536 / 3) + 4) }), /no card of at most 65536 bytes/],
+    [info({ card: "e30" }), /isn't base64/],
+    [info({ card: "e3 0=" }), /isn't base64/],
+  ];
+  for (const [extensions, why] of bad) {
+    const r = payeeCardOf(extensions);
+    assert.equal(typeof r, "string", JSON.stringify(extensions));
+    assert.match(r as string, why, JSON.stringify(extensions));
+  }
+  // The largest card fits.
+  const big = Buffer.alloc(65_536, 0x20).toString("base64");
+  assert.equal((payeeCardOf(info({ card: big })) as { card: Uint8Array }).card.length, 65_536);
+  // Echoed without it; with nothing else, nothing is echoed.
+  assert.equal(echoExtensions(ext, null), undefined);
+  assert.deepEqual(echoExtensions({ ...ext, other: { info: 1 } }, null), { other: { info: 1 } });
+  assert.deepEqual(echoExtensions({}, null), {});
 });

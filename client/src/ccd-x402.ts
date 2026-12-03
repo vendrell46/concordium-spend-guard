@@ -15,6 +15,7 @@
 
 import { createHash } from "node:crypto";
 
+import { CARD_MAX_BYTES } from "./ccd-card.ts";
 import { type PayRequest, MAX_EXPIRY_MS, accountJson, u64 } from "./ccd-guard.ts";
 import { printable } from "./display.ts";
 
@@ -260,7 +261,9 @@ export interface BuyerIdentity {
  * our identity appended, when the challenge asks for it. Throws, before
  * anything is paid, when it asks for a badge we have none to show, or when
  * its info isn't ours to read: paying first would buy nothing. Other
- * extensions are echoed unchanged, as x402 asks. */
+ * extensions are echoed unchanged, as x402 asks, except the seller's own
+ * card (below): the seller has it, and PAYMENT-SIGNATURE has room for one
+ * card, the buyer's. */
 export function echoExtensions(extensions: unknown, buyer: BuyerIdentity | null): Record<string, unknown> | undefined {
   if (extensions === undefined) {
     return undefined;
@@ -269,6 +272,10 @@ export function echoExtensions(extensions: unknown, buyer: BuyerIdentity | null)
     throw new Error("the challenge's extensions are not an object");
   }
   const out: Record<string, unknown> = { ...extensions };
+  delete out[PAYEE_EXTENSION];
+  if (Object.keys(out).length === 0 && PAYEE_EXTENSION in extensions) {
+    return undefined;
+  }
   const ours = extensions[BUYER_EXTENSION];
   if (ours === undefined) {
     return out;
@@ -301,6 +308,74 @@ export function buyerAsk(extensions: unknown): { required: boolean; registry: un
     return { required: ours.info.required === true, registry: ours.info.registry };
   }
   return null;
+}
+
+// ---- The payee's card, an x402 extension -----------------------------------
+//
+// A 402 is the word of whoever served it, and the registry is open: anyone
+// can register an agent, under any name. So a look-alike server can name
+// the real seller's agent, with the real wallet (the guard then pays the
+// real seller for a resource the look-alike won't deliver), or register an
+// agent of its own and hand over the real seller's card. The seller's card
+// closes both: the 402 carries the card's bytes, which must hash to the
+// payee entry's metadata_hash, register that agent, and list the origin the
+// agent asked. The 402 is the origin's word (https, or this machine) and
+// the card is the entry owner's, so each names the other. What is left is
+// a look-alike paid as itself, at its own origin, under a name like the
+// real one's: the approval screen shows the entry's name and the payee.
+
+export const PAYEE_EXTENSION = "concordium-payee-card";
+
+export interface PayeeCard {
+  /** The payee's token id, decimal, as the 402's `extra` names it. */
+  agentTokenId: string;
+  /** The card's exact bytes, whose SHA-256 is the entry's metadata_hash. */
+  card: Uint8Array;
+}
+
+/** The longest card text the extension may carry: CARD_MAX_BYTES in base64. */
+const PAYEE_CARD_CHARS = 4 * Math.ceil(CARD_MAX_BYTES / 3);
+
+/** The payee's card a challenge carries, or why there is none to check. */
+export function payeeCardOf(extensions: unknown): PayeeCard | string {
+  const ours = isObject(extensions) ? extensions[PAYEE_EXTENSION] : undefined;
+  if (ours === undefined) {
+    return `the 402 carries no ${PAYEE_EXTENSION} extension, so nothing ties its server to the payee`;
+  }
+  const info = isObject(ours) ? ours.info : undefined;
+  if (!isObject(info)) {
+    return `the 402's ${PAYEE_EXTENSION} extension has no info`;
+  }
+  const { agentTokenId, card } = info;
+  if (typeof agentTokenId !== "string" || !/^(?:0|[1-9]\d{0,19})$/.test(agentTokenId)) {
+    return `the 402's ${PAYEE_EXTENSION} names no agent in decimal`;
+  }
+  if (typeof card !== "string" || card.length > PAYEE_CARD_CHARS) {
+    return `the 402's ${PAYEE_EXTENSION} carries no card of at most ${CARD_MAX_BYTES} bytes`;
+  }
+  const bytes = Buffer.from(card, "base64");
+  if (bytes.toString("base64") !== card) {
+    return `the 402's ${PAYEE_EXTENSION} card isn't base64`;
+  }
+  return { agentTokenId, card: Uint8Array.from(bytes) };
+}
+
+/** The extension a seller puts in its 402: its token id and its card. */
+export function payeeExtension(agentTokenId: bigint, card: Uint8Array): Record<string, unknown> {
+  return {
+    [PAYEE_EXTENSION]: {
+      info: { agentTokenId: agentTokenId.toString(), card: Buffer.from(card).toString("base64") },
+      schema: {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        properties: {
+          agentTokenId: { type: "string", pattern: "^(0|[1-9][0-9]*)$" },
+          card: { type: "string", contentEncoding: "base64" },
+        },
+        required: ["agentTokenId", "card"],
+      },
+    },
+  };
 }
 
 /** The x402 PaymentPayload for a guarded payment that is on chain, as the

@@ -253,8 +253,10 @@ export async function startCcdPay(settings: CcdSettings, deps: StartDeps): Promi
       network: `ccd:${genesis.slice(0, 32)}`,
       claim,
       buyer,
-      // Our entry, read as a seller reads it.
+      // Our entry, read as a seller reads it, and the payee's.
       readEntry: (registry, id) => agentEntry(client, registry, id),
+      // Every x402 payment: the payee's card must list the origin asked.
+      checkPayee: true,
       // A payment made earlier (`paid_tx`), read from our own node.
       status: (txHash) => senderNode.status(txHash),
     });

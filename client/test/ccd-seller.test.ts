@@ -29,13 +29,15 @@ import {
   resourceInfo,
   seller,
   sellerHandler,
+  SELLER_CARD_MAX_BYTES,
+  sellerCardProblems,
   sellerPayTo,
   sellerServer,
   startSeller,
 } from "../src/ccd-seller.ts";
 import { facilitatorHandler } from "../src/ccd-service.ts";
 import type { SettleResponse, VerifyResponse } from "../src/ccd-settle.ts";
-import { BUYER_EXTENSION, TESTNET, echoExtensions, paymentHeader, requestFromChallenge } from "../src/ccd-x402.ts";
+import { BUYER_EXTENSION, PAYEE_EXTENSION, TESTNET, echoExtensions, payeeCardOf, payeeExtension, paymentHeader, requestFromChallenge } from "../src/ccd-x402.ts";
 
 const OWNER = "3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM";
 const AGENT = "3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb";
@@ -46,6 +48,8 @@ const GUARD = { index: 13159n, subindex: 0n };
 const HASH = "e1".repeat(32);
 const SIG = { 0: { 0: "ab".repeat(64) } };
 const CARD = new Uint8Array(readFileSync(new URL("../../concordium/agents/buyer.json", import.meta.url)));
+/** The seller's own card (agent 1491), which lists http://127.0.0.1:8403. */
+const SELLER_CARD = new Uint8Array(readFileSync(new URL("../../concordium/agents/seller.json", import.meta.url)));
 const WORLD = JSON.parse(readFileSync(new URL("../../concordium/testnet.json", import.meta.url), "utf8")) as {
   buyerCard: { uri: string; sha256: string };
 };
@@ -68,6 +72,7 @@ const S: SellerSettings = {
   feePayer: SPONSOR,
   maxTimeoutSeconds: 300,
   buyers: "verified",
+  card: SELLER_CARD,
   resources: [RESOURCE],
 };
 
@@ -193,18 +198,20 @@ test("without payment: a 402 naming the seller's agent and its wallet, and askin
         extra: { agentRegistry: "<12802,0>", agentTokenId: "1491", feePayer: SPONSOR },
       },
     ],
-    extensions: buyerExtension(S),
+    extensions: { ...payeeExtension(1491n, SELLER_CARD), ...buyerExtension(S) },
   });
   assert.deepEqual(body.extensions[BUYER_EXTENSION].info, { required: true, registry: "<12802,0>" });
+  // The seller's own card, as a buyer reads it.
+  assert.deepEqual(payeeCardOf(body.extensions), { agentTokenId: "1491", card: SELLER_CARD });
   assert.deepEqual(calls, []);
   // Our pay tool reads it as a payment of 1 CCD to agent 1491's wallet.
   const from = requestFromChallenge(body, REGISTRY, 0, SPONSOR, TESTNET);
   assert.equal(from.request.payeeAgent, "1491");
   assert.equal(from.request.payTo, SELLER);
   assert.equal(from.request.amountMicroCcd, "1000000");
-  // A seller that sells to anyone asks for no badge.
+  // A seller that sells to anyone asks for no badge, and still shows its card.
   const any = await seller({ ...S, buyers: "any" }, { chain: chain().chain, facilitator: f })(get());
-  assert.equal("extensions" in JSON.parse(any.body), false);
+  assert.deepEqual(Object.keys(JSON.parse(any.body).extensions), [PAYEE_EXTENSION]);
 });
 
 test("only the resource's own path, and only GET", async () => {
@@ -481,7 +488,7 @@ test("someone with only the hash can't hold a payment: an unclaimed request does
 // ---- Starting ------------------------------------------------------------------
 
 test("the seller's wallet is its registry entry's: Active, with a wallet, for this agent", async () => {
-  const seller1491 = entry({ tokenId: 1491n, owner: SELLER, wallet: SELLER });
+  const seller1491 = entry({ tokenId: 1491n, owner: SELLER, wallet: SELLER, metadataHash: cardHash(SELLER_CARD) });
   const at = (e: AgentEntry | null) => chain({ entries: new Map([[1491n, e]]) }).chain;
   assert.equal(await sellerPayTo(at(seller1491), REGISTRY, 1491n), SELLER);
   await assert.rejects(sellerPayTo(at(null), REGISTRY, 1491n), /agent 1491 isn't registered/);
@@ -491,13 +498,52 @@ test("the seller's wallet is its registry entry's: Active, with a wallet, for th
   // startSeller refuses mainnet by its genesis block and names the chain otherwise.
   const program = readSellerSettings(ENV);
   const genesis = (hex: string) => ({ async getConsensusStatus() { return { genesisBlock: BlockHash.fromHexString(hex) } as never; } });
-  const tn = await startSeller(program, { client: genesis(`4221332d34e1694168c2a0c0b3fd0f27${"00".repeat(16)}`) as never, chain: at(seller1491) });
+  const testnet = genesis(`4221332d34e1694168c2a0c0b3fd0f27${"00".repeat(16)}`) as never;
+  const tn = await startSeller(program, { client: testnet, chain: at(seller1491), card: SELLER_CARD });
   assert.equal(tn.network, TESTNET);
   assert.equal(tn.payTo, SELLER);
+  assert.deepEqual(tn.card, SELLER_CARD);
   await assert.rejects(
-    startSeller(program, { client: genesis(`9dd9ca4d19e9393877d2c44b70f89acb${"00".repeat(16)}`) as never, chain: at(seller1491) }),
+    startSeller(program, { client: genesis(`9dd9ca4d19e9393877d2c44b70f89acb${"00".repeat(16)}`) as never, chain: at(seller1491), card: SELLER_CARD }),
     /refusing to run on mainnet/,
   );
+  // A card a buyer would refuse: not the one anchored, or not listing this server.
+  await assert.rejects(
+    startSeller(program, { client: testnet, chain: at({ ...seller1491, metadataHash: cardHash(CARD) }), card: SELLER_CARD }),
+    /a buyer would refuse the seller's card: the card's SHA-256 is/,
+  );
+  await assert.rejects(
+    startSeller({ ...program, baseUrl: "http://127.0.0.1:8404" }, { client: testnet, chain: at(seller1491), card: SELLER_CARD }),
+    /a buyer would refuse the seller's card: the card lists http:\/\/127\.0\.0\.1:8403, not http:\/\/127\.0\.0\.1:8404/,
+  );
+});
+
+test("the seller's own card: anchored in its entry, registering it, listing its server", () => {
+  const want = { network: TESTNET, registry: REGISTRY, agentId: 1491n, baseUrl: "http://127.0.0.1:8403" };
+  const e = entry({ tokenId: 1491n, owner: SELLER, wallet: SELLER, metadataHash: cardHash(SELLER_CARD) });
+  assert.deepEqual(sellerCardProblems(e, SELLER_CARD, want), []);
+  // The path doesn't matter; the origin does.
+  assert.deepEqual(sellerCardProblems(e, SELLER_CARD, { ...want, baseUrl: "http://127.0.0.1:8403/shop" }), []);
+  assert.deepEqual(sellerCardProblems(e, SELLER_CARD, { ...want, baseUrl: "https://seller.example.test" }), ["the card lists http://127.0.0.1:8403, not https://seller.example.test"]);
+  assert.deepEqual(sellerCardProblems(e, SELLER_CARD, { ...want, baseUrl: "http://seller.example.test" }), ["the card lists http://127.0.0.1:8403, not http://seller.example.test"]);
+  // The buyer's card, anchored as the seller's, registers another agent and lists no server.
+  const borrowed = sellerCardProblems({ ...e, metadataHash: cardHash(CARD) }, CARD, want);
+  assert.ok(borrowed.some((p) => /0 registrations as agent 1491/.test(p)), borrowed.join("; "));
+  assert.deepEqual(sellerCardProblems(null, SELLER_CARD, want), ["agent 1491 isn't registered"]);
+  // At most 4 KiB, so the 402's header stays well inside what a Node client reads.
+  const padded = (n: number) => {
+    const card = JSON.parse(Buffer.from(SELLER_CARD).toString("utf8"));
+    card.description += "d".repeat(n - SELLER_CARD.length);
+    return new Uint8Array(Buffer.from(JSON.stringify(card), "utf8"));
+  };
+  const full = padded(SELLER_CARD_MAX_BYTES);
+  assert.equal(full.length, SELLER_CARD_MAX_BYTES);
+  assert.deepEqual(sellerCardProblems({ ...e, metadataHash: cardHash(full) }, full, want), []);
+  const over = padded(SELLER_CARD_MAX_BYTES + 1);
+  assert.deepEqual(sellerCardProblems({ ...e, metadataHash: cardHash(over) }, over, want), ["the card is 4097 bytes, and a 402 carries at most 4096"]);
+  const header = Buffer.from(JSON.stringify(paymentRequired({ ...S, card: full }, RESOURCE, "x".repeat(512))), "utf8").toString("base64");
+  assert.ok(header.length < 12_288, String(header.length));
+  assert.match(sellerCardProblems({ ...e, status: "Revoked" }, SELLER_CARD, want).join(), /revoked/);
 });
 
 const ENV = {
@@ -508,6 +554,7 @@ const ENV = {
   CSG_FACILITATOR_URL: "http://127.0.0.1:8402",
   CSG_SETTLE_TOKEN: "t".repeat(32),
   CSG_SELLER_URL: "http://127.0.0.1:8403/",
+  CSG_SELLER_CARD: "/c/seller.json",
 };
 
 test("csg-seller's settings come from the environment, and the token never shows in an error", () => {
@@ -522,11 +569,13 @@ test("csg-seller's settings come from the environment, and the token never shows
     listen: { host: "127.0.0.1", port: 8403 },
     buyers: "verified",
     priceMicroCcd: "1000000",
+    cardFile: "/c/seller.json",
   });
   const s = readSellerSettings({ ...ENV, CSG_BUYERS: "any", CSG_PRICE_MICROCCD: "2500000", CSG_LISTEN: "[::1]:9000" });
   assert.deepEqual([s.buyers, s.priceMicroCcd, s.listen], ["any", "2500000", { host: "::1", port: 9000 }]);
   const cases: [Record<string, string | undefined>, RegExp][] = [
     [{ CSG_SELLER_AGENT: undefined }, /CSG_SELLER_AGENT is not set/],
+    [{ CSG_SELLER_CARD: undefined }, /CSG_SELLER_CARD is not set/],
     [{ CSG_SELLER_AGENT: "01491" }, /CSG_SELLER_AGENT must be the seller's token id/],
     [{ CSG_SELLER_AGENT: (2n ** 64n).toString() }, /CSG_SELLER_AGENT must be/],
     [{ CSG_SETTLE_TOKEN: "short-secret" }, /CSG_SETTLE_TOKEN must be at least 32 printable characters/],

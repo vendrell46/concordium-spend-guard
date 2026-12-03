@@ -100,7 +100,8 @@ export function canonicalJson(value: unknown): string {
   throw new Error(`a ${typeof value} can't go in a card`);
 }
 
-export interface BuyerCardInput {
+/** What every card of ours says about its entry. */
+interface CardCommon {
   /** CAIP-2, `ccd:` and 32 hex digits. */
   network: string;
   registry: GuardAddress;
@@ -108,16 +109,27 @@ export interface BuyerCardInput {
   agentId: bigint;
   /** The entry's owner: the accountable human. */
   owner: string;
-  guard: GuardAddress;
-  /** The account the agent signs its `pay` calls from. */
-  agentAccount: string;
   name: string;
   description: string;
   version: string;
 }
 
-/** The buyer's card as a JSON value. */
-export function buyerCard(c: BuyerCardInput): Json {
+export interface BuyerCardInput extends CardCommon {
+  guard: GuardAddress;
+  /** The account the agent signs its `pay` calls from. */
+  agentAccount: string;
+}
+
+export interface SellerCardInput extends CardCommon {
+  /** Where the seller's x402 resources are served (https, or http on this
+   * machine). The card lists it as a service, and a buyer pays a 402 only
+   * when its resource is served from an origin the payee's card lists. */
+  url: string;
+}
+
+/** A registration file and A2A card for one entry: the badge extension,
+ * then `extensions`, with `services` as given. */
+function agentCard(c: CardCommon, services: Json[], extensions: Json[]): Json {
   checkNetwork(c.network);
   if (c.agentId > BigInt(Number.MAX_SAFE_INTEGER)) {
     // The card page makes agentId a JSON number, which can't hold more.
@@ -151,25 +163,81 @@ export function buyerCard(c: BuyerCardInput): Json {
             verification: { service: "Concordium Agent Registry", docs: BADGE_DOCS },
           },
         },
-        {
-          uri: GUARD_EXTENSION,
-          description: "This agent pays only through a concordium-spend-guard contract owned by the entry's owner",
-          required: false,
-          params: {
-            guard: caipContract(c.network, c.guard),
-            agentAccount: caipAccount(c.network, c.agentAccount),
-          },
-        },
+        ...extensions,
       ],
     },
     defaultInputModes: ["text/plain"],
     defaultOutputModes: ["text/plain"],
     skills: [],
-    services: [],
+    services,
     x402Support: true,
     active: true,
     registrations: [{ agentId: Number(c.agentId), agentRegistry: registry }],
   };
+}
+
+/** The buyer's card as a JSON value. It serves nothing, so it lists no
+ * services; it says which guard it pays through. */
+export function buyerCard(c: BuyerCardInput): Json {
+  return agentCard(c, [], [
+    {
+      uri: GUARD_EXTENSION,
+      description: "This agent pays only through a concordium-spend-guard contract owned by the entry's owner",
+      required: false,
+      params: {
+        guard: caipContract(c.network, c.guard),
+        agentAccount: caipAccount(c.network, c.agentAccount),
+      },
+    },
+  ]);
+}
+
+/** The seller's card as a JSON value: one `web` service, the origin its
+ * x402 resources are served from. */
+export function sellerCard(c: SellerCardInput): Json {
+  const origin = webOrigin(c.url);
+  if (origin === null) {
+    throw new Error("the seller's url must be https, or http on this machine, with no credentials");
+  }
+  return agentCard(c, [{ name: "web", endpoint: `${origin}/` }], []);
+}
+
+/** The exact bytes of the seller's card. */
+export function sellerCardBytes(c: SellerCardInput): Uint8Array {
+  return Buffer.from(canonicalJson(sellerCard(c)), "utf8");
+}
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** The origin a buyer can trust a 402 from: https, or http on this
+ * machine, where nothing between could have rewritten it. Null for
+ * anything else, and for a URL with credentials in it. */
+export function webOrigin(text: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.has(url.hostname))) {
+    return url.origin;
+  }
+  return null;
+}
+
+/** The origins a card lists as services: each `services[].endpoint` that is
+ * a URL `webOrigin` accepts. */
+export function cardOrigins(card: Record<string, unknown>): string[] {
+  const services = Array.isArray(card.services) ? card.services : [];
+  const origins: string[] = [];
+  for (const s of services) {
+    if (isObject(s) && typeof s.endpoint === "string") {
+      const o = webOrigin(s.endpoint);
+      if (o !== null) origins.push(o);
+    }
+  }
+  return origins;
 }
 
 /** The exact bytes we serve at `agent_uri`, and hash into `metadata_hash`. */

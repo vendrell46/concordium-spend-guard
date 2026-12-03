@@ -22,8 +22,20 @@ import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
 import type { ItemStatus } from "./ccd-send.ts";
 import { guardPaymentOf, paymentMismatch } from "./ccd-settle.ts";
 import { plain, printable } from "./display.ts";
-import { type BuyerIdentity, type ClaimSignature, buyerAsk, claimMessage, echoExtensions, paymentHeader, registryJson, requestFromChallenge, TESTNET } from "./ccd-x402.ts";
-import { checkBadge, guardClaimMismatch } from "./ccd-card.ts";
+import {
+  type BuyerIdentity,
+  type ClaimSignature,
+  type FromChallenge,
+  buyerAsk,
+  claimMessage,
+  echoExtensions,
+  paymentHeader,
+  payeeCardOf,
+  registryJson,
+  requestFromChallenge,
+  TESTNET,
+} from "./ccd-x402.ts";
+import { cardOrigins, checkBadge, guardClaimMismatch, webOrigin } from "./ccd-card.ts";
 import type { AgentEntry } from "./ccd-registry.ts";
 
 import {
@@ -386,10 +398,11 @@ export interface DirectInput {
   expires_in_s?: number;
 }
 
-/** An x402 challenge to pay, or, with `paid_tx`, one already paid by that
- * transaction (a held payment a person approved, or an earlier `pay` whose
- * answer was lost) to claim without paying again. */
-export type CcdPayInput = { x402: unknown; paid_tx?: string } | DirectInput;
+/** An x402 challenge to pay, with `url`, the URL that answered with it; or,
+ * with `paid_tx`, one already paid by that transaction (a held payment a
+ * person approved, or an earlier `pay` whose answer was lost) to claim
+ * without paying again. */
+export type CcdPayInput = { x402: unknown; url?: string; paid_tx?: string } | DirectInput;
 
 const DIRECT_FIELDS = ["payee_agent", "pay_to", "amount", "reference", "expires_in_s"];
 
@@ -402,11 +415,14 @@ export function parseCcdPayInput(value: unknown): CcdPayInput {
   const input = value as Record<string, unknown>;
   const keys = Object.keys(input);
   if (keys.includes("x402")) {
-    if (keys.some((key) => key !== "x402" && key !== "paid_tx")) {
-      throw new Error("an x402 challenge comes alone, or with paid_tx: the challenge says what to pay");
+    if (keys.some((key) => key !== "x402" && key !== "paid_tx" && key !== "url")) {
+      throw new Error("an x402 challenge comes with url, or with paid_tx: the challenge says what to pay");
+    }
+    if (input.url !== undefined && (typeof input.url !== "string" || input.url.length > 2048)) {
+      throw new Error("url must be the URL that answered with this 402, as text");
     }
     if (!keys.includes("paid_tx")) {
-      return { x402: input.x402 };
+      return input.url === undefined ? { x402: input.x402 } : { x402: input.x402, url: input.url };
     }
     if (typeof input.paid_tx !== "string" || !/^[0-9a-f]{64}$/.test(input.paid_tx)) {
       throw new Error("paid_tx must be a transaction hash, 64 lowercase hex characters");
@@ -615,6 +631,56 @@ export async function ownBadgeProblems(
   return mismatch === null ? [] : [mismatch];
 }
 
+/** What stops this 402's payee from being the server the agent asked, or
+ * nothing. `asked` is the URL that answered with the 402: it must be https
+ * (or http on this machine), and the challenge's resource must be at the
+ * same origin. The challenge must carry the payee's card
+ * (`concordium-payee-card`), for the agent it pays, and the card must hold
+ * as a badge (the entry in the guard's registry is `Active`, its
+ * `metadata_hash` is the card's, and the card registers this agent there)
+ * and list that origin as a service. The entry is read fresh. The problems
+ * may quote the seller: escape them to show them. */
+export async function payeeCardProblems(
+  asked: string,
+  challenge: Record<string, unknown>,
+  from: FromChallenge,
+  readEntry: EntryReader,
+  network: string,
+  config: GuardConfig,
+): Promise<string[]> {
+  const origin = webOrigin(asked);
+  if (origin === null) {
+    return [`the URL asked, ${asked}, isn't https, or http on this machine, without credentials`];
+  }
+  if (webOrigin(from.resource.url as string) !== origin) {
+    return [`the 402 from ${origin} sells a resource at ${from.resource.url as string}`];
+  }
+  const shown = payeeCardOf(challenge.extensions);
+  if (typeof shown === "string") {
+    return [shown];
+  }
+  const payee = from.request.payeeAgent;
+  if (shown.agentTokenId !== payee) {
+    return [`the 402 pays agent ${payee} and shows agent ${shown.agentTokenId}'s card`];
+  }
+  const id = BigInt(payee);
+  let entry: AgentEntry | null;
+  try {
+    entry = await readEntry(config.registry, id);
+  } catch (e) {
+    return [`agent ${payee}'s entry couldn't be read: ${(e as Error).message}`];
+  }
+  const { problems, badge } = checkBadge(entry, shown.card, { network, registry: config.registry, agentId: id });
+  if (badge === null) {
+    return problems.map((p) => `agent ${payee}: ${p}`);
+  }
+  const listed = cardOrigins(badge.card);
+  if (!listed.includes(origin)) {
+    return [`agent ${payee}'s card lists ${listed.length === 0 ? "no server" : listed.join(", ")}, not ${origin}`];
+  }
+  return [];
+}
+
 /** The extensions an x402 payment carries back, and why a seller that
  * requires our badge would refuse it (null when it wouldn't). A seller that
  * asks for a badge gets ours, checked first as it will check it
@@ -741,6 +807,9 @@ export async function ccdPay(
     readEntry?: EntryReader;
     /** A transaction's status on our node, by hash: how `paid_tx` is read. */
     status?: (txHash: string) => Promise<ItemStatus>;
+    /** Pay an x402 challenge only when the payee's card lists the origin
+     * that answered (`payeeCardProblems`). csg-pay-mcp always sets it. */
+    checkPayee?: boolean;
   },
 ): Promise<CcdPayReport> {
   const { guard, node, schema, sender, sponsor, network, claim, buyer = null, readEntry } = deps;
@@ -759,6 +828,18 @@ export async function ccdPay(
     const { extensions, refusal } = await x402Extensions(input.x402, buyer, readEntry, network ?? TESTNET, guard, config);
     if (input.paid_tx !== undefined) {
       return claimPaid(input.paid_tx, from, extensions, refusal, { guard, schema, network, claim, status: deps.status });
+    }
+    if (deps.checkPayee === true) {
+      if (deps.readEntry === undefined) {
+        throw new Error("this tool can't read the registry, so it can't check the payee's card");
+      }
+      if (input.url === undefined) {
+        throw new Error("give url, the URL that answered with this 402: the payee's card must list its origin. Nothing was paid");
+      }
+      const problems = await payeeCardProblems(input.url, input.x402 as Record<string, unknown>, from, deps.readEntry, network ?? TESTNET, config);
+      if (problems.length > 0) {
+        throw new Error(`the payee's card doesn't back this server (${problems.map((p) => plain(p)).join("; ")}): nothing was paid`);
+      }
     }
     // Before anything is paid: a seller that wants a badge we can't show
     // would take the payment and refuse the resource.
@@ -821,7 +902,7 @@ export const CCD_PAY_TOOL = {
     "Ask the spending guard to make one CCD payment to an agent in its registry. The guard " +
     "holds the funds and decides: the answer is paid, refused, or pending (held for a human, " +
     "who approves the exact payment). It pays the registry's wallet for the payee's agent and " +
-    "nothing else. Give either `x402` alone (the 402 challenge, as received) or `payee_agent`, " +
+    "nothing else. Give either `x402` with `url` (the 402 challenge, as received, and the URL that answered with it) or `payee_agent`, " +
     "`pay_to` and `amount`. After a held x402 payment is approved, give the same `x402` with " +
     "`paid_tx`, the approval's transaction hash: that pays nothing again, and gives the " +
     "PAYMENT-SIGNATURE. This tool can do nothing else, and it cannot approve anything. " +
@@ -833,8 +914,15 @@ export const CCD_PAY_TOOL = {
         type: "object",
         description:
           "An x402 version 2 PaymentRequired challenge, unchanged. Its `exact` CCD requirements " +
-          "on Concordium testnet must name the payee in extra.agentRegistry and extra.agentTokenId. " +
+          "on Concordium testnet must name the payee in extra.agentRegistry and extra.agentTokenId, " +
+          "and it must carry the payee's Agent Card (the concordium-payee-card extension). " +
           "When it's paid, the answer ends with the PAYMENT-SIGNATURE header to retry the request with.",
+      },
+      url: {
+        type: "string",
+        description:
+          "With x402: the URL you requested that answered with this 402. The payee's card must " +
+          "list its origin, or nothing is paid.",
       },
       paid_tx: {
         type: "string",

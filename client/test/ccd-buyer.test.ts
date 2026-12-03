@@ -18,8 +18,11 @@ import {
   buyerInput,
   buyerMismatch,
   registerBuyer,
+  SELLER_URL,
+  anchorSellerCard,
+  sellerInput,
 } from "../src/ccd-buyer.ts";
-import { cardBytes, cardHash, checkBadge, guardClaimMismatch } from "../src/ccd-card.ts";
+import { cardBytes, cardHash, cardOrigins, checkBadge, guardClaimMismatch, sellerCardBytes } from "../src/ccd-card.ts";
 import type { Roles, World } from "../src/ccd-deploy.ts";
 import { type GuardAddress } from "../src/ccd-node.ts";
 import type { GuardConfig } from "../src/ccd-pay.ts";
@@ -368,4 +371,75 @@ test("agent 1552's real testnet entry backs the committed card", () => {
   // The same entry doesn't back another agent's card, or a card one byte off.
   assert.notDeepEqual(checkBadge(entry, Buffer.concat([bytes, Buffer.from(" ")]), want).problems, []);
   assert.notDeepEqual(checkBadge(entry, bytes, { ...want, agentId: 1491n }).problems, []);
+});
+
+test("the committed seller card is the testnet world's, byte for byte, and lists csg-seller's default URL", () => {
+  const dir = new URL("../../concordium/", import.meta.url);
+  const w = JSON.parse(readFileSync(new URL("testnet.json", dir), "utf8")) as World;
+  const bytes = readFileSync(new URL("agents/seller.json", dir));
+  assert.equal(w.sellerAgent, "1491");
+  assert.deepEqual(bytes, Buffer.from(sellerCardBytes(sellerInput(w))), "write it again with `ccd-testnet.ts seller-card`, then anchor it");
+  const card = JSON.parse(bytes.toString("utf8"));
+  assert.equal(SELLER_URL, "http://127.0.0.1:8403");
+  assert.deepEqual(cardOrigins(card), [SELLER_URL]);
+  assert.deepEqual(card.registrations, [{ agentId: 1491, agentRegistry: "ccd:4221332d34e1694168c2a0c0b3fd0f27:12802.0" }]);
+  // The seller registered itself, so its account owns the entry.
+  const entry: AgentEntry = {
+    tokenId: 1491n, owner: w.roles.seller, agentUri: "https://example.test/seller.json", metadataHash: cardHash(bytes),
+    externalKey: null, wallet: w.roles.seller, status: "Active", registeredAtMs: 1n, revokedAtMs: null, revocationReason: null, metadata: [],
+  };
+  assert.deepEqual(checkBadge(entry, bytes, { network: w.network, registry: { index: 12802n, subindex: 0n }, agentId: 1491n }).problems, []);
+  assert.notDeepEqual(checkBadge({ ...entry, owner: w.roles.owner }, bytes, { network: w.network, registry: { index: 12802n, subindex: 0n }, agentId: 1491n }).problems, []);
+  assert.throws(() => sellerInput({ ...w, sellerAgent: null }), /no seller agent yet/);
+});
+
+test("the seller's card is anchored from its own entry, read back as a buyer checks it, and once", async () => {
+  const f = fake();
+  const sellerUri = URI.replace("buyer.json", "seller.json");
+  const seller1491 = {
+    tokenId: 1491n, owner: ROLES.seller, agentUri: null, metadataHash: null, externalKey: null, wallet: ROLES.seller,
+    status: "Active" as const, registeredAtMs: 1n, revokedAtMs: null, revocationReason: null, metadata: [],
+  };
+  f.entries.set(1491n, structuredClone(seller1491));
+  const w = world();
+  const saved: World[] = [];
+  const deps = { chain: f.chain, roles: ROLES, world: w, save: async (x: World) => void saved.push(structuredClone(x)), log: () => {} };
+  const bytes = sellerCardBytes(sellerInput(w));
+  const out = await anchorSellerCard(deps, sellerUri, bytes);
+  assert.deepEqual(f.sent, ["setAgentUri 1491"]);
+  assert.deepEqual(out.sellerCard, { uri: sellerUri, sha256: Buffer.from(cardHash(bytes)).toString("hex") });
+  assert.deepEqual(out.txs.map((t) => t.step), ["anchor the seller's card"]);
+  assert.ok(saved.length >= 2, "saved after sending and after checking");
+  // A second run sends nothing.
+  await anchorSellerCard(deps, sellerUri, bytes);
+  assert.deepEqual(f.sent, ["setAgentUri 1491"]);
+  // The same URI with another hash, or another URI with this hash, is anchored again.
+  f.entries.get(1491n)!.metadataHash = new Uint8Array(32);
+  await anchorSellerCard(deps, sellerUri, bytes);
+  assert.deepEqual(f.sent, ["setAgentUri 1491", "setAgentUri 1491"]);
+  await anchorSellerCard(deps, `${sellerUri}?v=2`, bytes);
+  assert.deepEqual(f.sent, ["setAgentUri 1491", "setAgentUri 1491", "setAgentUri 1491"]);
+  assert.equal(f.entries.get(1491n)!.agentUri, `${sellerUri}?v=2`);
+
+  // Refused before sending: another file, a URI we don't anchor, an entry
+  // that isn't the seller's own.
+  const g = fake();
+  g.entries.set(1491n, structuredClone(seller1491));
+  const gd = { ...deps, chain: g.chain, world: world() };
+  await assert.rejects(anchorSellerCard(gd, sellerUri, Buffer.concat([bytes, Buffer.from(" ")])), /isn't this world's seller card/);
+  await assert.rejects(anchorSellerCard(gd, "http://example.test/seller.json", bytes), /must be https/);
+  g.entries.set(1491n, { ...structuredClone(seller1491), owner: ROLES.owner });
+  await assert.rejects(anchorSellerCard(gd, sellerUri, bytes), /the seller's agent 1491: its owner is 3Zzd/);
+  g.entries.set(1491n, { ...structuredClone(seller1491), status: "Revoked" });
+  await assert.rejects(anchorSellerCard(gd, sellerUri, bytes), /the seller's agent 1491: it is revoked/);
+  assert.deepEqual(g.sent, []);
+  // Sent, but not read back.
+  g.entries.set(1491n, structuredClone(seller1491));
+  g.ignoreSet = true;
+  await assert.rejects(anchorSellerCard(gd, sellerUri, bytes), /doesn't hold .* and the card's hash after anchoring/);
+  assert.deepEqual(g.sent, ["setAgentUri 1491"]);
+  // Off testnet, nothing is read or sent.
+  const m = fake(MAINNET_GENESIS);
+  await assert.rejects(anchorSellerCard({ ...deps, chain: m.chain, world: world() }, sellerUri, bytes), /not testnet/);
+  assert.deepEqual(m.sent, []);
 });

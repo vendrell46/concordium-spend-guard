@@ -4,8 +4,11 @@
 // - A request without payment gets a 402: x402 v2's PaymentRequired, in the
 //   PAYMENT-REQUIRED header and the body, with one `exact` CCD requirement
 //   naming the seller's own agent (our extension, ccd-x402.ts) and its
-//   wallet as the registry has it. A seller that sells only to verified
-//   agents says so with the buyer-badge extension.
+//   wallet as the registry has it, and the seller's own Agent Card (the
+//   payee-card extension), which lists this server: a buyer pays only when
+//   the card it is shown is anchored in the seller's entry and lists the
+//   origin it asked. A seller that sells only to verified agents says so
+//   with the buyer-badge extension.
 // - A request with PAYMENT-SIGNATURE is checked here first (x402 v2, this
 //   resource, exactly these requirements), then by our facilitator's
 //   `/verify`, which vouches that the guard paid this challenge and that
@@ -32,14 +35,14 @@ import { createServer } from "node:http";
 
 import { AccountAddress } from "@concordium/web-sdk";
 
-import { type Badge, CARD_MAX_BYTES, caipContract, checkBadge, guardClaimMismatch } from "./ccd-card.ts";
+import { type Badge, CARD_MAX_BYTES, caipContract, cardOrigins, checkBadge, guardClaimMismatch, webOrigin } from "./ccd-card.ts";
 import { type Env, contractAddress, isLocal, nodeSettings, setting } from "./ccd-main.ts";
 import { type ApproverGrpcLike, type GrpcLike, type GuardAddress, agentEntry, chainOf, genesisHash, grpcGuardNode } from "./ccd-node.ts";
 import { type GuardConfig, guardConfig } from "./ccd-pay.ts";
 import type { AgentEntry } from "./ccd-registry.ts";
 import { accountJson } from "./ccd-guard.ts";
 import type { SettleResponse, VerifyResponse } from "./ccd-settle.ts";
-import { BUYER_EXTENSION, MAX_TIMEOUT_S, canonicalJson, registryJson } from "./ccd-x402.ts";
+import { BUYER_EXTENSION, MAX_TIMEOUT_S, canonicalJson, payeeExtension, registryJson } from "./ccd-x402.ts";
 import { plain } from "./display.ts";
 
 export interface SellerResource {
@@ -70,6 +73,9 @@ export interface SellerSettings {
   maxTimeoutSeconds: number;
   /** Whether a buyer must show an Active badge from a guard. */
   buyers: "any" | "verified";
+  /** The seller's own Agent Card, the exact bytes its entry anchors; every
+   * 402 carries it (`sellerCardProblems` checks it at start). */
+  card: Uint8Array;
   resources: SellerResource[];
 }
 
@@ -167,7 +173,10 @@ export function paymentRequired(s: SellerSettings, r: SellerResource, error: str
     error,
     resource: resourceInfo(s, r),
     accepts: [requirementsFor(s, r)],
-    ...(s.buyers === "verified" ? { extensions: buyerExtension(s) } : {}),
+    extensions: {
+      ...payeeExtension(s.agentTokenId, s.card),
+      ...(s.buyers === "verified" ? buyerExtension(s) : {}),
+    },
   };
 }
 
@@ -355,6 +364,35 @@ export async function sellerPayTo(chain: SellerChain, registry: GuardAddress, id
   return AccountAddress.fromBase58(entry.wallet).address;
 }
 
+/** The largest card the seller shows. Its 402 carries the card in base64
+ * inside PAYMENT-REQUIRED, itself base64, and Node's fetch reads 16 KiB of
+ * response headers by default: 4 KiB keeps the header near 8 KiB. */
+export const SELLER_CARD_MAX_BYTES = 4096;
+
+/** What stops the seller's own card from holding where a buyer checks it,
+ * or nothing: the seller's entry is `Active` and anchors these bytes, the
+ * card registers this agent in this registry, and it lists the origin of
+ * `baseUrl` as a service. A buyer refuses to pay a 402 whose card fails. */
+export function sellerCardProblems(
+  entry: AgentEntry | null,
+  card: Uint8Array,
+  want: { network: string; registry: GuardAddress; agentId: bigint; baseUrl: string },
+): string[] {
+  if (card.length > SELLER_CARD_MAX_BYTES) {
+    return [`the card is ${card.length} bytes, and a 402 carries at most ${SELLER_CARD_MAX_BYTES}`];
+  }
+  const { problems, badge } = checkBadge(entry, card, want);
+  if (badge === null) {
+    return problems;
+  }
+  const origin = webOrigin(want.baseUrl);
+  const listed = cardOrigins(badge.card);
+  if (origin === null || !listed.includes(origin)) {
+    return [`the card lists ${listed.length === 0 ? "no server" : listed.join(", ")}, not ${origin ?? want.baseUrl}`];
+  }
+  return [];
+}
+
 /** The HTTP server csg-seller runs: room in the headers for
  * PAYMENT-SIGNATURE with the largest card, and the usual headers beside
  * it, and nothing waits long. */
@@ -463,6 +501,8 @@ export interface SellerProgramSettings {
   listen: { host: string; port: number };
   buyers: "any" | "verified";
   priceMicroCcd: string;
+  /** The path of the seller's Agent Card's exact bytes. */
+  cardFile: string;
 }
 
 function webUrl(value: string, what: string): string {
@@ -516,6 +556,7 @@ export function readSellerSettings(env: Env): SellerProgramSettings {
     listen: { host: m[1].replace(/^\[(.*)\]$/, "$1"), port: Number(m[2]) },
     buyers,
     priceMicroCcd: price,
+    cardFile: setting(env, "CSG_SELLER_CARD"),
   };
 }
 
@@ -538,25 +579,38 @@ export function grpcSellerChain(client: GrpcLike & Pick<ApproverGrpcLike, "getIn
   };
 }
 
-/** Everything before listening: refuse mainnet, find the seller's wallet. */
+/** Everything before listening: refuse mainnet, find the seller's wallet,
+ * and refuse a card a buyer would refuse. `card` is the bytes of
+ * `p.cardFile`. */
 export async function startSeller(
   p: SellerProgramSettings,
-  deps: { client: Parameters<typeof genesisHash>[0]; chain: SellerChain },
+  deps: { client: Parameters<typeof genesisHash>[0]; chain: SellerChain; card: Uint8Array },
 ): Promise<SellerSettings> {
   const genesis = await genesisHash(deps.client);
   if (chainOf(genesis) === "mainnet") {
     throw new Error("refusing to run on mainnet: this seller is for testnet");
   }
   const payTo = await sellerPayTo(deps.chain, p.registry, p.agentTokenId);
+  const network = `ccd:${genesis.slice(0, 32)}`;
+  const problems = sellerCardProblems(await deps.chain.entry(p.registry, p.agentTokenId), deps.card, {
+    network,
+    registry: p.registry,
+    agentId: p.agentTokenId,
+    baseUrl: p.baseUrl,
+  });
+  if (problems.length > 0) {
+    throw new Error(`a buyer would refuse the seller's card: ${problems.join("; ")}`);
+  }
   return {
     baseUrl: p.baseUrl,
-    network: `ccd:${genesis.slice(0, 32)}`,
+    network,
     registry: p.registry,
     agentTokenId: p.agentTokenId,
     payTo,
     feePayer: p.feePayer,
     maxTimeoutSeconds: 300,
     buyers: p.buyers,
+    card: deps.card,
     resources: [demoResource(p.priceMicroCcd)],
   };
 }
