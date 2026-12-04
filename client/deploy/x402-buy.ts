@@ -53,7 +53,7 @@ try {
   say(`  buyer badge: ${challenge.extensions?.["concordium-buyer-badge"] ? "required" : "not asked"}`);
   say(`  payee card: ${challenge.extensions?.["concordium-payee-card"] ? "shown" : "none"}; resource ${plain(String(challenge.resource?.url))}`);
 
-  const report = await run(paidTx === undefined ? { x402: challenge, url } : { x402: challenge, paid_tx: paidTx });
+  const report = await run(paidTx === undefined ? { x402: challenge, url } : { x402: challenge, url, paid_tx: paidTx });
   say(`pay${paidTx === undefined ? "" : ` (claiming ${paidTx})`}: ${report.status}`);
   for (const line of report.text.split("\n")) {
     say(`  ${line.startsWith("x402 PAYMENT-SIGNATURE ") ? "x402 PAYMENT-SIGNATURE <base64>" : line}`);

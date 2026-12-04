@@ -398,10 +398,10 @@ export interface DirectInput {
   expires_in_s?: number;
 }
 
-/** An x402 challenge to pay, with `url`, the URL that answered with it; or,
+/** An x402 challenge to pay, with `url`, the URL that answered with it; and
  * with `paid_tx`, one already paid by that transaction (a held payment a
  * person approved, or an earlier `pay` whose answer was lost) to claim
- * without paying again. */
+ * without paying again. csg-pay-mcp needs `url` either way. */
 export type CcdPayInput = { x402: unknown; url?: string; paid_tx?: string } | DirectInput;
 
 const DIRECT_FIELDS = ["payee_agent", "pay_to", "amount", "reference", "expires_in_s"];
@@ -421,13 +421,14 @@ export function parseCcdPayInput(value: unknown): CcdPayInput {
     if (input.url !== undefined && (typeof input.url !== "string" || input.url.length > 2048)) {
       throw new Error("url must be the URL that answered with this 402, as text");
     }
+    const asked = input.url === undefined ? {} : { url: input.url };
     if (!keys.includes("paid_tx")) {
-      return input.url === undefined ? { x402: input.x402 } : { x402: input.x402, url: input.url };
+      return { x402: input.x402, ...asked };
     }
     if (typeof input.paid_tx !== "string" || !/^[0-9a-f]{64}$/.test(input.paid_tx)) {
       throw new Error("paid_tx must be a transaction hash, 64 lowercase hex characters");
     }
-    return { x402: input.x402, paid_tx: input.paid_tx };
+    return { x402: input.x402, ...asked, paid_tx: input.paid_tx };
   }
   for (const key of keys) {
     if (!DIRECT_FIELDS.includes(key)) {
@@ -547,7 +548,7 @@ function report(
           ...(reference === null
             ? []
             : [
-                "Once it is approved, call pay with this same x402 challenge and paid_tx set to the approval's " +
+                "Once it is approved, call pay with this same x402 challenge and url, and paid_tx set to the approval's " +
                   "transaction hash: that pays nothing again, and gives the PAYMENT-SIGNATURE.",
               ]),
         ];
@@ -826,20 +827,25 @@ export async function ccdPay(
     const config = await guardConfig(node, schema);
     const from = requestFromChallenge(input.x402, config.registry, now, sponsor, network);
     const { extensions, refusal } = await x402Extensions(input.x402, buyer, readEntry, network ?? TESTNET, guard, config);
-    if (input.paid_tx !== undefined) {
-      return claimPaid(input.paid_tx, from, extensions, refusal, { guard, schema, network, claim, status: deps.status });
-    }
+    // A claim is what lets a seller settle the payment, so it goes only
+    // where a payment would: a server the payee's card lists. A look-alike
+    // holding it could hand it to the real seller and keep the resource, or
+    // settle it first wherever it can settle, and serve the agent anything.
     if (deps.checkPayee === true) {
+      const outcome = input.paid_tx === undefined ? "nothing was paid" : "no claim was signed, and nothing was paid again";
       if (deps.readEntry === undefined) {
         throw new Error("this tool can't read the registry, so it can't check the payee's card");
       }
       if (input.url === undefined) {
-        throw new Error("give url, the URL that answered with this 402: the payee's card must list its origin. Nothing was paid");
+        throw new Error(`give url, the URL that answered with this 402: the payee's card must list its origin; ${outcome}`);
       }
       const problems = await payeeCardProblems(input.url, input.x402 as Record<string, unknown>, from, deps.readEntry, network ?? TESTNET, config);
       if (problems.length > 0) {
-        throw new Error(`the payee's card doesn't back this server (${problems.map((p) => plain(p)).join("; ")}): nothing was paid`);
+        throw new Error(`the payee's card doesn't back this server (${problems.map((p) => plain(p)).join("; ")}): ${outcome}`);
       }
+    }
+    if (input.paid_tx !== undefined) {
+      return claimPaid(input.paid_tx, from, extensions, refusal, { guard, schema, network, claim, status: deps.status });
     }
     // Before anything is paid: a seller that wants a badge we can't show
     // would take the payment and refuse the resource.
@@ -881,7 +887,7 @@ export async function ccdPay(
             const signature = await claim!(claimMessage(network ?? TESTNET, sent.tx_hash));
             r.text += `\nx402 PAYMENT-SIGNATURE ${paymentHeader(x402.resource, x402.accepted, sent.tx_hash, signature, x402.extensions)}`;
           } catch (e) {
-            r.text += `\nThe claim couldn't be signed (${plain((e as Error).message)}), so there is no PAYMENT-SIGNATURE: do not pay again. To try the claim again, call pay with this x402 challenge and paid_tx ${sent.tx_hash}.`;
+            r.text += `\nThe claim couldn't be signed (${plain((e as Error).message)}), so there is no PAYMENT-SIGNATURE: do not pay again. To try the claim again, call pay with this x402 challenge and url, and paid_tx ${sent.tx_hash}.`;
           }
         }
         return r;
@@ -905,7 +911,8 @@ export const CCD_PAY_TOOL = {
     "nothing else. Give either `x402` with `url` (the 402 challenge, as received, and the URL that answered with it) or `payee_agent`, " +
     "`pay_to` and `amount`. After a held x402 payment is approved, give the same `x402` with " +
     "`paid_tx`, the approval's transaction hash: that pays nothing again, and gives the " +
-    "PAYMENT-SIGNATURE. This tool can do nothing else, and it cannot approve anything. " +
+    "PAYMENT-SIGNATURE (with `url` too: the claim goes only to a server the payee's card lists). " +
+    "This tool can do nothing else, and it cannot approve anything. " +
     "After `unknown`, do not pay again before checking: the payment may have gone through.",
   inputSchema: {
     type: "object",
@@ -922,7 +929,7 @@ export const CCD_PAY_TOOL = {
         type: "string",
         description:
           "With x402: the URL you requested that answered with this 402. The payee's card must " +
-          "list its origin, or nothing is paid.",
+          "list its origin, or nothing is paid, and no claim is signed.",
       },
       paid_tx: {
         type: "string",

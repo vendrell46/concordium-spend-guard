@@ -255,7 +255,7 @@ test("pay takes an x402 challenge with the URL that answered, or a payment field
   // A payment made earlier, to claim: x402 and the transaction's hash. The
   // URL is read only to pay.
   assert.deepEqual(parseCcdPayInput({ x402: { any: 1 }, paid_tx: HASH }), { x402: { any: 1 }, paid_tx: HASH });
-  assert.deepEqual(parseCcdPayInput({ x402: { any: 1 }, paid_tx: HASH, url: "https://a.test" }), { x402: { any: 1 }, paid_tx: HASH });
+  assert.deepEqual(parseCcdPayInput({ x402: { any: 1 }, paid_tx: HASH, url: "https://a.test" }), { x402: { any: 1 }, url: "https://a.test", paid_tx: HASH });
   assert.throws(() => parseCcdPayInput({ x402: {}, paid_tx: HASH, amount: "1" }), /comes with url, or with paid_tx/);
   for (const paid_tx of ["CD".repeat(32), "cd".repeat(31), `${"cd".repeat(32)}0`, 5, null, ""]) {
     assert.throws(() => parseCcdPayInput({ x402: {}, paid_tx }), /paid_tx must be a transaction hash/, String(paid_tx));
@@ -620,7 +620,7 @@ test("x402: without a claim signer nothing is paid; a claim that fails after pay
   const r = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [paidFor(c)], tx_hash: HASH }).sender, claim: broken });
   assert.equal(r.status, "paid");
   assert.doesNotMatch(r.text, /PAYMENT-SIGNATURE /);
-  assert.match(r.text, new RegExp(`The claim couldn't be signed \\(the key\\\\nis gone\\), so there is no PAYMENT-SIGNATURE: do not pay again\\. To try the claim again, call pay with this x402 challenge and paid_tx ${HASH}\\.$`));
+  assert.match(r.text, new RegExp(`The claim couldn't be signed \\(the key\\\\nis gone\\), so there is no PAYMENT-SIGNATURE: do not pay again\\. To try the claim again, call pay with this x402 challenge and url, and paid_tx ${HASH}\\.$`));
   // A refused payment has no header, and nothing is claimed.
   claims.length = 0;
   const refused = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [event("Refused")], tx_hash: HASH }).sender, claim });
@@ -1018,7 +1018,7 @@ test("x402: a payment held for a human says how to claim it once approved; a dir
   claims.length = 0;
   const r = await ccdPay({ x402: c }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [held], tx_hash: HASH }).sender, claim });
   assert.equal(r.status, "pending");
-  assert.match(r.text, /\nOnce it is approved, call pay with this same x402 challenge and paid_tx set to the approval's transaction hash: that pays nothing again, and gives the PAYMENT-SIGNATURE\.\nx402 reference /);
+  assert.match(r.text, /\nOnce it is approved, call pay with this same x402 challenge and url, and paid_tx set to the approval's transaction hash: that pays nothing again, and gives the PAYMENT-SIGNATURE\.\nx402 reference /);
   assert.doesNotMatch(r.text, /PAYMENT-SIGNATURE [A-Za-z0-9+/=]/);
   assert.deepEqual(claims, []);
   const d = await ccdPay(direct, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender({ kind: "final", events: [held], tx_hash: HASH }).sender });
@@ -1130,7 +1130,7 @@ test("x402: the payee's card must back the server that answered, before anything
       ccdPay(url === undefined ? { x402: challenge } : { x402: challenge, url }, deps(registry.readEntry, none)),
       (e: Error) => {
         assert.match(e.message, why, name);
-        assert.match(e.message, /nothing was paid/i, name);
+        assert.match(e.message, /[:;] nothing was paid$/, name);
         return true;
       },
       name,
@@ -1150,6 +1150,50 @@ test("x402: the payee's card must back the server that answered, before anything
   // The seller's quotes come back escaped.
   const quoted = { ...withCard(card), resource: { url: "https://lookalike.test/\u202edata" } };
   await assert.rejects(ccdPay({ x402: quoted, url: "https://api.example.test/" }, deps(honest.readEntry)), (e: Error) => !/\u202e/.test(e.message));
+});
+
+test("x402 with paid_tx: the claim goes only to a server the payee's card lists, checked before the transaction is read", async () => {
+  // A claim is what lets a seller settle the payment. A look-alike holding
+  // it could hand it to the real seller and keep the resource.
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const card = payeeCard();
+  const c = withCard(card);
+  const honest = readerOf(new Map([[5n, payeeEntry(card)]]));
+  const none = sender(new Error("must not be called"));
+  const deps = (readEntry: ReturnType<typeof readerOf>["readEntry"], status: ReturnType<typeof statusOf>["status"]) => ({
+    guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, readEntry, checkPayee: true, status,
+  });
+  claims.length = 0;
+  const look = statusOf(finalized(summaryOf({ events: [paidEvent(c)] })));
+  const r = await ccdPay({ x402: c, url: "https://api.example.test/data", paid_tx: PAID_TX }, deps(honest.readEntry, look.status));
+  assert.equal(r.status, "paid", r.text);
+  assert.deepEqual(claims, [claimMessage(TESTNET, PAID_TX)]);
+  assert.deepEqual(honest.asked, ["<12802,0> 5"]);
+  assert.deepEqual(look.asked, [PAID_TX]);
+
+  const elsewhere = { ...withCard(card), resource: { url: "https://lookalike.test/data" } };
+  const cases: [string, ReturnType<typeof withCard>, string | undefined, ReturnType<typeof readerOf>, RegExp][] = [
+    ["no url", c, undefined, honest, /^give url, the URL that answered with this 402: the payee's card must list its origin; no claim was signed, and nothing was paid again$/],
+    ["a look-alike passing on the real 402", c, "https://lookalike.test/data", honest, /the 402 from https:\/\/lookalike\.test sells a resource at https:\/\/api\.example\.test\/data\): no claim was signed, and nothing was paid again$/],
+    ["a look-alike at its own resource url", elsewhere, "https://lookalike.test/data", honest, /agent 5's card lists https:\/\/api\.example\.test, not https:\/\/lookalike\.test\): no claim was signed/],
+    // Its server may no longer be its own: fail closed, as for a payment.
+    ["a payee revoked since", c, "https://api.example.test/data", readerOf(new Map([[5n, payeeEntry(card, { status: "Revoked" })]])), /agent 5: the entry is revoked\): no claim was signed/],
+  ];
+  for (const [name, challenge, url, registry, why] of cases) {
+    claims.length = 0;
+    const seen = statusOf(finalized(summaryOf({ events: [paidEvent(challenge)] })));
+    await assert.rejects(
+      ccdPay(url === undefined ? { x402: challenge, paid_tx: PAID_TX } : { x402: challenge, url, paid_tx: PAID_TX }, deps(registry.readEntry, seen.status)),
+      (e: Error) => {
+        assert.match(e.message, why, name);
+        return true;
+      },
+      name,
+    );
+    assert.deepEqual(claims, [], name);
+    assert.deepEqual(seen.asked, [], name);
+  }
+  assert.deepEqual(none.sent, []);
 });
 
 test("payeeCardProblems lists every problem of a card that fails as a badge", async () => {

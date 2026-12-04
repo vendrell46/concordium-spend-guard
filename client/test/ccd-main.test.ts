@@ -613,14 +613,20 @@ test("csg-pay-mcp always checks the payee's card: no card, another server, or no
 test("x402 paid_tx end to end: a payment made earlier is read from our node, claimed without signing a transaction, and our facilitator honours the claim", async () => {
   const resource = { url: "https://api.example.test/data" };
   const accepted = { scheme: "exact", network: TESTNET, amount: "1500000", asset: "CCD", payTo: BOB, maxTimeoutSeconds: 60, extra: { feePayer: SPONSOR, agentRegistry: "<12802,0>", agentTokenId: "5" } };
-  const c = client({ events: [paidWith(challengeReference(2, resource, accepted))] });
+  const c = client({ events: [paidWith(challengeReference(2, resource, accepted))], entries: payee() });
   const f = cosigning();
   const run = await startCcdPay(settings, { client: c.client as never, schema, facilitator: f.facilitator, signer: agentSigner() });
-  const challenge = { x402Version: 2, resource, accepts: [accepted] };
+  const challenge = { x402Version: 2, resource, accepts: [accepted], extensions: PAYEE_EXT() };
   const txHash = "e1".repeat(32);
+  // A claim settles the payment, so csg-pay-mcp hands one only to a server
+  // the payee's card lists: without url, or at another origin, nothing is
+  // read or signed.
+  await assert.rejects(run({ x402: challenge, paid_tx: txHash }), /give url.*no claim was signed, and nothing was paid again$/);
+  await assert.rejects(run({ x402: challenge, url: "https://api-example.test/data", paid_tx: txHash }), /the 402 from https:\/\/api-example\.test sells a resource.*no claim was signed/);
+  assert.ok(!c.calls.some((x) => x.startsWith("status")), c.calls.join("\n"));
   // The node's first answer is "not final yet": nothing is claimed.
-  await assert.rejects(run({ x402: challenge, paid_tx: txHash }), /isn't final yet/);
-  const r = await run({ x402: challenge, paid_tx: txHash });
+  await assert.rejects(run({ x402: challenge, url: ASKED, paid_tx: txHash }), /isn't final yet/);
+  const r = await run({ x402: challenge, url: ASKED, paid_tx: txHash });
   assert.equal(r.status, "paid", r.text);
   assert.deepEqual(f.seen, [], "nothing went to the facilitator");
   assert.ok(!c.calls.some((x) => x.startsWith("nonce")), "no transaction was signed");
@@ -634,7 +640,7 @@ test("x402 paid_tx end to end: a payment made earlier is read from our node, cla
   const store = memoryStore();
   assert.equal((await settlePayment(request, { ...deps, store })).success, true);
   // Another price is another challenge, which that transaction didn't pay.
-  await assert.rejects(run({ x402: { ...challenge, accepts: [{ ...accepted, amount: "1500001" }] }, paid_tx: txHash }), /didn't pay this challenge: the guard paid another amount/);
+  await assert.rejects(run({ x402: { ...challenge, accepts: [{ ...accepted, amount: "1500001" }] }, url: ASKED, paid_tx: txHash }), /didn't pay this challenge: the guard paid another amount/);
 });
 
 test("the buyer's card is read at start: 1 byte to 64 KiB, or it doesn't start", async () => {
