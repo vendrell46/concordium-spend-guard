@@ -26,10 +26,15 @@
 // A lost answer from `/settle` mustn't cost the buyer the resource: the
 // seller remembers which payments it sent to `/settle` without an answer,
 // and a retry with the same payment that the facilitator reports as
-// already settled is delivered then, since only this resource's server
-// can have settled a payment for it. A payment is delivered once. The
-// record is in memory: after a restart, a payment whose answer was lost is
-// "already settled" and its buyer has to ask a person.
+// already settled is delivered then. That reading holds while the
+// facilitator's settle token is this seller's alone: settling takes the
+// token and the agent's claim, and the buyer's tool hands the claim only
+// to the server the payee's card lists. A facilitator shared by several
+// sellers under one token would let another holder of the token, handed
+// the claim, settle first; then this payment buys the resource twice. A
+// payment is delivered once. The record is in memory: after a restart, a
+// payment whose answer was lost is "already settled" and its buyer has to
+// ask a person.
 
 import { createServer } from "node:http";
 
@@ -335,8 +340,8 @@ export function seller(
           error: `the facilitator didn't answer /settle: ${plain((e as Error).message)}; retry with the same PAYMENT-SIGNATURE`,
         });
       }
-      // Settled by our own lost request: only this resource's server can
-      // settle a payment whose reference names this resource.
+      // Settled by our own lost request, while the settle token is ours
+      // alone (the header comment says what a shared token changes).
       if (!settled.success && !(before === "lost" && settled.errorReason === ALREADY_SETTLED)) {
         return challenge(s, r, `${settled.errorReason}: ${settled.errorMessage}`, { "payment-response": b64(settled) });
       }

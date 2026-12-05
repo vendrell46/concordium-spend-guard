@@ -1128,6 +1128,38 @@ MUTANTS = {
         ('ccd n12 record http no time limit', 'signal: AbortSignal.timeout(timeoutMs), ', ''),
         ('ccd n12 record http no body ok', '    if (response.body === null) {', '    if (false) {'),
     ],
+    # 5 Dec: the demo's launcher and its look-alike (client/deploy).
+    "../deploy/ccd-demo.ts": [
+        ("ccd n17 demo key mode unchecked", "if ((mode & 0o077) !== 0) {", "if (false) {"),
+        ("ccd n17 demo key mode others only", "if ((mode & 0o077) !== 0) {", "if ((mode & 0o007) !== 0) {"),
+        ("ccd n17 demo key address unchecked", "if (j.address !== address) {", "if (false) {"),
+        ("ccd n17 demo key format unchecked", 'if (typeof j.signKey !== "string" || !/^[0-9a-f]{64}$/.test(j.signKey)) {', 'if (typeof j.signKey !== "string") {'),
+        ("ccd n17 demo child inherits the environment", "    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,\n", "    ...(process.env as Record<string, string>),\n    PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,\n"),
+        ("ccd n17 demo seller gets the sponsor key", '      settleToken: true,\n    });\n  }\n  if (what === "look-alike"', '      settleToken: true,\n      key: { role: "sponsor", variable: "CSG_SPONSOR_KEY" },\n    });\n  }\n  if (what === "look-alike"'),
+        ("ccd n17 demo agent gets the settle token", '      key: { role: "agent", variable: "CSG_AGENT_KEY" },\n', '      key: { role: "agent", variable: "CSG_AGENT_KEY" },\n      settleToken: true,\n'),
+        ("ccd n17 demo approver's key file", 'key_file: join(dirs.roles, "owner.json")', 'key_file: join(dirs.roles, "agent.json")'),
+        ("ccd n17 demo settled hashes in memory", ', CSG_SETTLED_FILE: join(dirs.state, "settled.txt") }', " }"),
+        ("ccd n17 demo facilitator takes arguments", 'if (what === "facilitator" && rest.length === 0) {', 'if (what === "facilitator") {'),
+        ("ccd n17 demo zero price", r"/^[1-9]\d{0,18}$/.test(rest[0])", r"/^\d{1,19}$/.test(rest[0])"),
+        ("ccd n17 demo look-alike any mode", '(rest[1] === "pass" || rest[1] === "own")', "true"),
+        ("ccd n17 demo buy any hash", "(rest.length === 2 && HASH.test(rest[1]))", "rest.length === 2"),
+        ("ccd n17 demo buy any url", r" && /^https?:\/\//.test(rest[0])", ""),
+        ("ccd n17 demo approve any id", '(rest[0] === "list" || ID.test(rest[0]))', "true"),
+        ("ccd n17 demo reject any id", 'rest[0] === "reject" && ID.test(rest[1])', 'rest[0] === "reject"'),
+        ("ccd n17 demo token mode unchecked", " || (statSync(path).mode & 0o077) !== 0) {", ") {"),
+        ("ccd n17 demo token any content", "if (!/^[0-9a-f]{64}$/.test(token) ||", "if (false ||"),
+        ("ccd n17 demo token overwritten", "    linkSync(mine, path);\n", "    writeFileSync(path, readFileSync(mine));\n"),
+        ("ccd n17 demo token own file left", "    unlinkSync(mine);\n", ""),
+        ("ccd n17 demo record any flag", '(rest.length === 1 && rest[0] === "--md")', "rest.length === 1"),
+    ],
+    "../deploy/look-alike.ts": [
+        ("ccd n17 look-alike forwards payments", 'if (req.headers["payment-signature"] !== undefined) {', "if (false) {"),
+        ("ccd n17 look-alike prints the payment", "log(`${path}: a PAYMENT-SIGNATURE arrived;", 'log(`${path}: ${String(req.headers["payment-signature"])} a PAYMENT-SIGNATURE arrived;'),
+        ("ccd n17 look-alike own is pass", 'if (mode === "pass") {\n    return real;', 'if (true) {\n    return real;'),
+        ("ccd n17 look-alike own keeps no path", "url: `${origin}${url.pathname}`", "url: origin"),
+        ("ccd n17 look-alike any status", "if (answer.status !== 402) {", "if (false) {"),
+        ("ccd n17 look-alike header from the seller", 'Buffer.from(JSON.stringify(body), "utf8")', 'Buffer.from(JSON.stringify(real), "utf8")'),
+    ],
     "near.ts": [
         ("a deposit", "teraToGas(tgas), 0n)", "teraToGas(tgas), 1n)"),
         ("gas ignored", "teraToGas(tgas)", "teraToGas(300)"),
@@ -1152,7 +1184,7 @@ slow = fast + sorted(f"test-near/{p.name}" for p in (repo / "client/test-near").
 # A test that already fails would make every mutant look caught.
 r = subprocess.run(slow, cwd=repo / "client", capture_output=True, text=True)
 assert r.returncode == 0, f"the client tests fail before any mutant:\n{r.stdout[-2000:]}"
-survived, count = [], 0
+survived, timed_out, count = [], [], 0
 for name, mutants in MUTANTS.items():
     file = src / name
     original = file.read_text()
@@ -1161,21 +1193,31 @@ for name, mutants in MUTANTS.items():
     (backups / name.replace("../", "").replace("/", "__")).write_text(original)
     try:
         for label, old, new in mutants:
-            if only and only not in label:
+            # "file:<name>" runs one file's whole set; anything else filters
+            # by label.
+            if only.startswith("file:") and name != only[5:]:
+                continue
+            if only and not only.startswith("file:") and only not in label:
                 continue
             count += 1
             assert original.count(old) >= 1, f"{label}: pattern not found"
             assert original.count(old) == 1 or label == "gas ignored", f"{label}: pattern found {original.count(old)} times"
             file.write_text(original.replace(old, new, 1))
             run = slow if name == "near.ts" else fast
+            # A run past 120 s counts as caught (a mutant can make a test
+            # wait forever), but it may only be a busy machine: it is printed
+            # as `timeout` and listed at the end, to be run again alone.
             try:
                 r = subprocess.run(run, cwd=repo / "client", capture_output=True, text=True, timeout=120)
-                caught = r.returncode != 0
+                caught, word = r.returncode != 0, "caught  "
             except subprocess.TimeoutExpired:
-                caught = True
-            print(f"{'caught  ' if caught else 'SURVIVED'} {name}: {label}", flush=True)
+                caught, word = True, "timeout "
+                timed_out.append(f"{name}: {label}")
+            print(f"{word if caught else 'SURVIVED'} {name}: {label}", flush=True)
             if not caught:
                 survived.append(f"{name}: {label}")
     finally:
         file.write_text(original)
 print(f"{count} mutants; survived:", survived or "none")
+if timed_out:
+    print("timed out (counted as caught; run each again alone):", timed_out)

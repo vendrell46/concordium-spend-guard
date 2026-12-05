@@ -68,7 +68,7 @@ The agent paid no fees: every `pay` was sponsored. A paying `pay` uses about 2,1
 - **It pays the server the agent asked, not a look-alike.** The registry is open, so a look-alike server can name the real seller's agent, or show the real seller's card under an agent of its own. The tool pays an x402 challenge only when the payee's card, whose hash is anchored in its entry, registers that agent and lists the origin the agent requested: the 402 is the server's word and the card is the agent owner's, and each must name the other. It is the x402 Agent Safety Bench's "borrowed badge" and "changed card", refused before anything is signed.
 - **A person approves one exact payment.** The approval carries the full payload, and its hash is the one the agent's tool printed when the guard held it. If anything differs, the guard refuses (`PayloadMismatch`).
 - **Only the agent can claim its x402 payment.** A guarded payment is final before the seller sees it, so its hash is public. The x402 payload carries the agent's signature over the hash as well, so someone watching the chain can't settle it first. A payment held for a person is claimed the same way once approved: given the approval's hash, the tool reads that transaction from our node and runs the facilitator's own checks before the agent's key signs anything, and hands the claim only to a server the payee's card lists, as for a payment.
-- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 80 mutants of the guard (run on 21 Nov; its code hasn't changed since) and 1,070 of the client, every one run on 4 Dec. None survive.
+- **Each check is tested by removing it.** The runners in [`tools/`](tools/README.md) weaken one check at a time and require a test to fail: 80 mutants of the guard (run on 21 Nov and again on 5 Dec; its code hasn't changed since 21 Nov) and 1,097 of the client: 1,070 run on 4 Dec, and the 27 added on 5 Dec for the demo's launcher and look-alike, run then with the seller's whole set. None survive.
 
 ## Who it's for
 
@@ -84,12 +84,12 @@ Setup: Rust through rustup (`rust-toolchain.toml` brings the toolchain and the `
 | Do | See |
 | --- | --- |
 | `cd concordium && ../tools/clean cargo +stable fetch && cd ..` then `tools/clean scripts/ccd-test.sh --offline --locked` | `test result: ok. 45 passed` for the guard (both contracts deployed on `concordium-smart-contract-testing`'s chain), `8 passed` for the schema, `4 passed` for the registry's answers |
-| `(cd client && npm ci --ignore-scripts && npm test)` | `pass 462` and `fail 0`: the tool, the facilitator, the approver, the seller and the record, against mocks of the node built from the guard's own vectors and testnet's answers |
+| `(cd client && npm ci --ignore-scripts && npm test)` | `pass 470` and `fail 0`: the tool, the facilitator, the approver, the seller, the record and the demo's launcher, against mocks of the node built from the guard's own vectors and testnet's answers |
 | `CSG_NODE=grpc.testnet.concordium.com:20000 CSG_GUARD="<13159,0>" node client/bin/csg-record.ts --md` | the testnet guard's record, read now, ending in `**Complete:** every check below passed.`; no key needed |
 | `python3 -I tools/mutate_ccd.py . tools/clean <backup dir>` | `caught` for each weakened check in the guard, then `80 mutants; survived: none` |
-| `scripts/ccd-deployable.sh` | the guard built as deployed (cargo-concordium 5, schema embedded, no local paths), and its whole suite run again on that file |
+| `scripts/ccd-deployable.sh` | the guard built as deployed (cargo-concordium 5, schema embedded, no local paths), and its whole suite run again on that file; on 5 Dec, on a fresh clone here, the module came out byte for byte the one on testnet (`74272289…8b9f`) |
 
-Every command and what each test level covers are in [concordium/README.md](concordium/README.md#running-the-tests). Third-party tools (cargo-concordium) and dependencies belong in a directory of their own, run without keys in the environment.
+The demo's five scenes, with their commands and what each prints, are in [concordium/DEMO.md](concordium/DEMO.md). Every command and what each test level covers are in [concordium/README.md](concordium/README.md#running-the-tests). Third-party tools (cargo-concordium) and dependencies belong in a directory of their own, run without keys in the environment.
 
 To put a world of your own on testnet: `node client/deploy/ccd-testnet.ts <module.wasm.v1> <dir>`, with the module a passing `scripts/ccd-deployable.sh` wrote and four test accounts' keys in `<dir>` (only the owner's and the seller's are read; [the steps](concordium/README.md#on-testnet)).
 
