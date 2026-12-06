@@ -114,14 +114,33 @@ function paid(over: { id?: bigint; agent?: bigint; to?: string; amount?: bigint;
 }
 const expired = (id: bigint) => Buffer.concat([Buffer.from([3]), u64(id)]).toString("hex");
 
-function updated(address: ContractAddress.Type, name: string, events: string[] = [], amount = 0n) {
+/** Chain time in these tests, and when the requests they pay expire. */
+const NOW = 1_795_000_000_000;
+const EXPIRES = BigInt(NOW) + 60_000n;
+
+/** The guard's parameter for `pay`, or `approve` (the request id first):
+ * token id (length byte 8), pay_to, amount, reference, expires_at. */
+function guardParameter(entrypoint: string, expiresAtMs = EXPIRES, lengthByte = 8, extra = 0): Parameter.Type {
+  const pay = Buffer.concat([
+    Buffer.from([lengthByte]),
+    u64(5n),
+    Buffer.from(AccountAddress.fromBase58(SELLER).decodedAddress),
+    u64(1_500_000n),
+    Buffer.from(REFERENCE, "hex"),
+    u64(expiresAtMs),
+    Buffer.alloc(extra),
+  ]);
+  return Parameter.fromBuffer(entrypoint === "approve" ? Buffer.concat([u64(258n), pay]) : pay);
+}
+
+function updated(address: ContractAddress.Type, name: string, events: string[] = [], amount = 0n, message = Parameter.empty()) {
   return {
     tag: TransactionEventTag.Updated,
     address,
     instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(AGENT) },
     amount: CcdAmount.fromMicroCcd(amount),
     contractVersion: 1,
-    message: Parameter.empty(),
+    message,
     receiveName: ReceiveName.fromString(name),
     events: events.map((e) => ContractEvent.fromHexString(e)),
   };
@@ -136,7 +155,9 @@ const transferred = (to = SELLER, amount = 1_500_000n, from = GUARD_ADDR) => ({
 /** A paying `pay` (or `approve`) as the chain reports it: the registry
  * call, the transfer, then the guard's own element with what it logged
  * after its last call. `before` is logged before the registry call. */
-function paying(o: { entrypoint?: string; events?: string[]; before?: string[]; transfers?: unknown[]; extra?: unknown[]; into?: bigint } = {}) {
+function paying(
+  o: { entrypoint?: string; events?: string[]; before?: string[]; transfers?: unknown[]; extra?: unknown[]; into?: bigint; parameter?: Parameter.Type } = {},
+) {
   const entrypoint = o.entrypoint ?? "pay";
   return {
     type: TransactionSummaryType.AccountTransaction,
@@ -154,18 +175,24 @@ function paying(o: { entrypoint?: string; events?: string[]; before?: string[]; 
       ...(o.transfers ?? [transferred()]),
       { tag: TransactionEventTag.Resumed, address: GUARD_ADDR, success: true },
       ...(o.extra ?? []),
-      updated(GUARD_ADDR, `ccd_spend_guard.${entrypoint}`, o.events ?? [paid({ mode: entrypoint === "approve" ? 1 : 0 })], o.into ?? 0n),
+      updated(
+        GUARD_ADDR,
+        `ccd_spend_guard.${entrypoint}`,
+        o.events ?? [paid({ mode: entrypoint === "approve" ? 1 : 0 })],
+        o.into ?? 0n,
+        o.parameter ?? guardParameter(entrypoint),
+      ),
     ],
   } as never;
 }
 
 function deps(
   status: ItemStatus | (() => Promise<ItemStatus>),
-  over: Partial<SettleDeps> & { keys?: () => Promise<unknown> } = {},
+  over: Partial<SettleDeps> & { keys?: () => Promise<unknown>; now?: () => Promise<number> } = {},
 ): SettleDeps & { looks: string[]; keyLooks: string[] } {
   const looks: string[] = [];
   const keyLooks: string[] = [];
-  const { keys, ...rest } = over;
+  const { keys, now, ...rest } = over;
   return {
     guard: GUARD,
     registry: "<12802,0>",
@@ -182,6 +209,7 @@ function deps(
         keyLooks.push(a);
         return (keys === undefined ? accountInfo(AGENT, [agentKey.pub]) : await keys()) as never;
       },
+      chainTimeMs: now ?? (async () => NOW),
     },
     looks,
     keyLooks,
@@ -506,4 +534,71 @@ test("the file store keeps settled hashes across a restart, and a damaged file s
   writeFileSync(path, `${HASH}`);
   assert.equal((await fileStore(path)).claim(HASH), false);
   await assert.rejects(fileStore(dir), /EISDIR/);
+});
+
+test("verify and settle (n18): a payment whose request has expired buys nothing, so an old payment can't settle a later challenge of the same resource and price", async () => {
+  // The reference names the resource and its terms, not the moment, so this
+  // facilitator, which doesn't remember the old payment, would otherwise
+  // settle it again for a new challenge.
+  for (const entrypoint of ["pay", "approve"]) {
+    const summary = paying({ entrypoint, events: [paid({ mode: entrypoint === "approve" ? 1 : 0 })], parameter: guardParameter(entrypoint, EXPIRES) });
+    // A millisecond before its expiry: valid, and it settles.
+    const live = deps(final(summary), { now: async () => Number(EXPIRES) - 1 });
+    assert.deepEqual(await verifyPayment(body(), live), { isValid: true, payer: "<1,7>" }, entrypoint);
+    assert.deepEqual(await settlePayment(body(), { ...live, store: memoryStore() }), { success: true, payer: "<1,7>", transaction: HASH, network: TESTNET });
+    // At its expiry, as the guard counts it, and three days on: refused by
+    // both, before the claim is checked, and nothing is recorded.
+    const message = `the request it paid expired at ${new Date(Number(EXPIRES)).toISOString()}, so the payment can no longer buy the resource`;
+    for (const now of [Number(EXPIRES), Number(EXPIRES) + 3 * 86_400_000]) {
+      const d = deps(final(summary), { now: async () => now });
+      assert.deepEqual(
+        await verifyPayment(body(), d),
+        { isValid: false, invalidReason: "invalid_exact_concordium_guard_expired", invalidMessage: message, payer: "<1,7>" },
+        `${entrypoint} at ${now}`,
+      );
+      const store = memoryStore();
+      assert.deepEqual(await settlePayment(body(), { ...d, store }), {
+        success: false,
+        errorReason: "invalid_exact_concordium_guard_expired",
+        errorMessage: message,
+        transaction: HASH,
+        network: TESTNET,
+      });
+      assert.equal(store.claim(HASH), true, "nothing was recorded");
+      assert.deepEqual(d.keyLooks, []);
+    }
+  }
+  // Our node's time failing is an error, not an expiry.
+  const down = deps(final(), {
+    now: async () => {
+      throw new Error("UNAVAILABLE");
+    },
+  });
+  assert.deepEqual(await verifyPayment(body(), down), {
+    isValid: false,
+    invalidReason: "unexpected_verify_error",
+    invalidMessage: "our node's time: UNAVAILABLE",
+    payer: "<1,7>",
+  });
+});
+
+test("guardPaymentOf (n18): the request's expiry is read from the call's parameter, and a parameter the guard wouldn't read isn't one of its payments", async () => {
+  assert.equal(guardPaymentOf(paying(), GUARD, types).expiresAtMs, EXPIRES);
+  assert.equal(guardPaymentOf(paying({ entrypoint: "approve" }), GUARD, types).expiresAtMs, EXPIRES);
+  assert.equal(guardPaymentOf(paying({ parameter: guardParameter("pay", 7n) }), GUARD, types).expiresAtMs, 7n);
+  const cases: [string, string, Parameter.Type][] = [
+    ["empty", "pay", Parameter.empty()],
+    ["a byte too many", "pay", guardParameter("pay", EXPIRES, 8, 1)],
+    ["a token id of 7 bytes", "pay", guardParameter("pay", EXPIRES, 7)],
+    ["approve's parameter", "pay", guardParameter("approve")],
+    ["pay's parameter", "approve", guardParameter("pay")],
+    ["a byte too many", "approve", guardParameter("approve", EXPIRES, 8, 1)],
+    ["a token id of 7 bytes", "approve", guardParameter("approve", EXPIRES, 7)],
+  ];
+  for (const [name, entrypoint, parameter] of cases) {
+    const summary = paying({ entrypoint, events: [paid({ mode: entrypoint === "approve" ? 1 : 0 })], parameter });
+    assert.throws(() => guardPaymentOf(summary, GUARD, types), new RegExp(`^Error: the guard's ${entrypoint} parameter doesn't read$`), `${entrypoint}: ${name}`);
+    const v = await verifyPayment(body(), deps(final(summary)));
+    assert.deepEqual(v, { isValid: false, invalidReason: "invalid_transaction_state", invalidMessage: `the guard's ${entrypoint} parameter doesn't read`, payer: "<1,7>" });
+  }
 });

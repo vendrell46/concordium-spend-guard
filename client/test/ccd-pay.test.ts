@@ -828,7 +828,16 @@ function paidEvent(
 
 /** A finalized `approve` (or `pay`) of GUARD that logged `events` and sent
  * `amount` to `to`, as the SDK reports it. */
-function summaryOf(o: { events: string[]; entrypoint?: string; to?: string; amount?: bigint; hash?: string; guard?: ContractAddress.Type; failed?: boolean }) {
+function summaryOf(o: {
+  events: string[];
+  entrypoint?: string;
+  to?: string;
+  amount?: bigint;
+  hash?: string;
+  guard?: ContractAddress.Type;
+  failed?: boolean;
+  expiresAtMs?: bigint;
+}) {
   const guard = o.guard ?? GUARD_ADDR;
   const base = {
     type: TransactionSummaryType.AccountTransaction,
@@ -866,12 +875,23 @@ function summaryOf(o: { events: string[]; entrypoint?: string; to?: string; amou
         instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(ALICE) },
         amount: CcdAmount.fromMicroCcd(0n),
         contractVersion: 1,
-        message: Parameter.empty(),
+        message: guardParameter(o.entrypoint ?? "approve", o.expiresAtMs),
         receiveName: ReceiveName.fromString(`ccd_spend_guard.${o.entrypoint ?? "approve"}`),
         events: o.events.map((e) => ContractEvent.fromHexString(e)),
       },
     ],
   } as never;
+}
+
+/** The guard's parameter for `pay`, or `approve` (the request id first), as
+ * the facilitator reads it: its size, the token id's length byte and the
+ * expiry, here far past every chain time these tests use. */
+function guardParameter(entrypoint: string, expiresAtMs = 4_102_444_800_000n): Parameter.Type {
+  const b = Buffer.alloc(entrypoint === "approve" ? 97 : 89);
+  const at = entrypoint === "approve" ? 8 : 0;
+  b[at] = 8;
+  b.writeBigUInt64LE(expiresAtMs, at + 81);
+  return Parameter.fromBuffer(b);
 }
 
 /** Our node's answer for one hash, recording what was asked. */
@@ -919,6 +939,36 @@ test("x402 with paid_tx: an approved payment of this challenge is claimed, and n
   claims.length = 0;
   await ccdPay({ x402: local, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, network: LOCAL, sender: none.sender, claim, status: statusOf(finalized(summaryOf({ events: [paidEvent(local)] }))).status });
   assert.deepEqual(claims, [claimMessage(LOCAL, PAID_TX)]);
+});
+
+test("x402 with paid_tx (n18): a payment whose request has expired paid an earlier challenge, so no claim is signed; one still running is claimed", async () => {
+  // The reference names the resource and its terms, not the moment: an old
+  // payment of the same report at the same price matches this challenge.
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const c = x402Challenge();
+  for (const [name, expiresAtMs] of [
+    ["at its expiry, as the guard counts it", BigInt(TYPICAL_NOW)],
+    ["three days old", BigInt(TYPICAL_NOW) - 3n * 86_400_000n],
+  ] as const) {
+    for (const entrypoint of ["approve", "pay"]) {
+      const none = sender(new Error("must not be called"));
+      claims.length = 0;
+      const status = statusOf(finalized(summaryOf({ entrypoint, events: [paidEvent(c, { mode: entrypoint === "pay" ? 0 : 1 })], expiresAtMs }))).status;
+      await assert.rejects(
+        ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, status }),
+        new RegExp(`^Error: transaction ${PAID_TX} paid an earlier request: the request it paid expired at ${new Date(Number(expiresAtMs)).toISOString().replace(/\./g, "\\.")}$`),
+        `${name}, ${entrypoint}`,
+      );
+      assert.deepEqual(claims, [], name);
+      assert.deepEqual(none.sent, [], name);
+    }
+  }
+  // A millisecond before its expiry it still buys this challenge.
+  claims.length = 0;
+  const live = statusOf(finalized(summaryOf({ events: [paidEvent(c)], expiresAtMs: BigInt(TYPICAL_NOW) + 1n }))).status;
+  const r = await ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, claim, status: live });
+  assert.equal(r.status, "paid");
+  assert.deepEqual(claims, [claimMessage(TESTNET, PAID_TX)]);
 });
 
 test("x402 with paid_tx: anything but this challenge's payment by the guard is refused before the claim is signed", async () => {

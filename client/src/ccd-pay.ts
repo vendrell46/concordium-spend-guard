@@ -20,7 +20,7 @@ import {
 } from "./ccd-guard.ts";
 import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
 import type { ItemStatus } from "./ccd-send.ts";
-import { guardPaymentOf, paymentMismatch } from "./ccd-settle.ts";
+import { expiredProblem, guardPaymentOf, paymentMismatch } from "./ccd-settle.ts";
 import { plain, printable } from "./display.ts";
 import {
   type BuyerIdentity,
@@ -722,10 +722,11 @@ async function x402Extensions(
  * key signs anything, the transaction is read from our node and checked
  * exactly as our facilitator's `/verify` will check it (ccd-settle.ts): a
  * final `pay` or `approve` of this guard that made one payment, and that
- * payment is this challenge's (payee, amount, agent and reference). So a
- * claim is signed only for a payment the facilitator will honour, and
- * never for a hash someone merely hands the agent. Throws, saying why, for
- * anything else: nothing moves here either way. */
+ * payment is this challenge's (payee, amount, agent and reference), and its
+ * request hasn't expired. So a claim is signed only for a payment the
+ * facilitator will honour, and never for a hash someone merely hands the
+ * agent. Throws, saying why, for anything else: nothing moves here either
+ * way. */
 async function claimPaid(
   txHash: string,
   from: { resource: unknown; accepted: Record<string, unknown>; reference: string },
@@ -737,6 +738,8 @@ async function claimPaid(
     network: string | undefined;
     claim: (message: string) => Promise<ClaimSignature>;
     status: ((txHash: string) => Promise<ItemStatus>) | undefined;
+    /** Chain time, which payments expire by. */
+    now: number;
   },
 ): Promise<CcdPayReport> {
   if (deps.status === undefined) {
@@ -765,6 +768,12 @@ async function claimPaid(
   const mismatch = paymentMismatch(p, from.accepted, from.reference);
   if (mismatch !== null) {
     throw new Error(`transaction ${txHash} didn't pay this challenge: ${mismatch.message}`);
+  }
+  // As /verify will: an old payment of the same resource at the same price
+  // has this challenge's reference, but it paid an earlier request.
+  const late = expiredProblem(made.expiresAtMs, deps.now);
+  if (late !== null) {
+    throw new Error(`transaction ${txHash} paid an earlier request: ${late}`);
   }
   const how = made.entrypoint === "approve" ? "approved and paid" : "paid";
   const lines = [
@@ -845,7 +854,7 @@ export async function ccdPay(
       }
     }
     if (input.paid_tx !== undefined) {
-      return claimPaid(input.paid_tx, from, extensions, refusal, { guard, schema, network, claim, status: deps.status });
+      return claimPaid(input.paid_tx, from, extensions, refusal, { guard, schema, network, claim, status: deps.status, now });
     }
     // Before anything is paid: a seller that wants a badge we can't show
     // would take the payment and refuse the resource.

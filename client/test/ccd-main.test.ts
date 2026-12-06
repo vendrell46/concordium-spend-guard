@@ -242,6 +242,17 @@ const schema = loadSchema();
 const TESTNET_GENESIS = `4221332d34e1694168c2a0c0b3fd0f27${"00".repeat(16)}`;
 const MAINNET_GENESIS = `9dd9ca4d19e9393877d2c44b70f89acb${"00".repeat(16)}`;
 // Chain time such that a 600 s expiry lands on the vectors' Paid event.
+/** The guard's parameter for `pay`, or `approve` (the request id first), as
+ * the facilitator reads it: its size, the token id's length byte and the
+ * expiry, here far past every chain time these tests use. */
+function guardParameter(entrypoint: string, expiresAtMs = 4_102_444_800_000n): Parameter.Type {
+  const b = Buffer.alloc(entrypoint === "approve" ? 97 : 89);
+  const at = entrypoint === "approve" ? 8 : 0;
+  b[at] = 8;
+  b.writeBigUInt64LE(expiresAtMs, at + 81);
+  return Parameter.fromBuffer(b);
+}
+
 const CHAIN_MS = 1_795_003_600_000 - 600_000;
 
 const AGENT_JWK = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
@@ -397,7 +408,7 @@ function client(over: { genesis?: string; balance?: bigint; events?: string[]; e
                   instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(BOB) },
                   amount: CcdAmount.zero(),
                   contractVersion: 1,
-                  message: Parameter.empty(),
+                  message: guardParameter("pay"),
                   receiveName: ReceiveName.fromString("ccd_spend_guard.pay"),
                   events: (over.events ?? [paidEvent]).map((e) => ContractEvent.fromHexString(e)),
                 },

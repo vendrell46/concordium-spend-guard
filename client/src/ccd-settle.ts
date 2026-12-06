@@ -15,6 +15,11 @@
 // - the `Paid` names the requirements' agent, `payTo` and `amount`, and the
 //   reference the `pay` tool computed from this challenge (ccd-x402.ts), so
 //   a payment for another price, payee or resource doesn't count;
+// - its request hasn't expired by chain time (`expiredProblem`). That
+//   reference names the resource and its terms, not the moment, so a later
+//   challenge for the same thing at the same price has the same one: the
+//   expiry, set from the challenge's `maxTimeoutSeconds`, is what keeps an
+//   old payment from buying it again;
 // - the payload's `claim` is the guard's agent's signature over the hash
 //   (ccd-x402.ts), checked against the agent's keys on chain. The hash is
 //   public once the payment is final, so without it anyone watching the
@@ -24,13 +29,15 @@
 // then records the hash, once: a payment buys one settlement, so the same
 // hash presented again (or by a second resource server with the same
 // requirements) is refused. The record outlives a restart only with a file
-// (`fileStore`).
+// (`fileStore`); a facilitator without the record could settle a hash
+// again only until its request expires.
 
 import { appendFile, readFile } from "node:fs/promises";
 
 import {
   AccountAddress,
   ContractAddress,
+  Parameter,
   ReceiveName,
   TransactionEventTag,
   TransactionHash,
@@ -54,6 +61,8 @@ export type Paid = Extract<GuardEvent, { kind: "Paid" }>;
 export interface GuardPayment {
   entrypoint: "pay" | "approve";
   paid: Paid;
+  /** The request's `expires_at` in ms, read from the call's parameter. */
+  expiresAtMs: bigint;
 }
 
 const MODE: Record<GuardPayment["entrypoint"], string> = { pay: "Autonomous", approve: "Approved" };
@@ -75,7 +84,7 @@ export function guardPaymentOf(summary: BlockItemSummary, guard: GuardAddress, t
   // Which entrypoint ran; submissionOf then checks it ran exactly once.
   const ran = summary.events.find(
     (e) => e !== null && e.tag === TransactionEventTag.Updated && ContractAddress.equals(e.address, contract),
-  ) as { receiveName: ReceiveName.Type } | undefined;
+  ) as { receiveName: ReceiveName.Type; message: Parameter.Type } | undefined;
   if (ran === undefined) {
     throw new Error("the guard didn't run");
   }
@@ -127,7 +136,36 @@ export function guardPaymentOf(summary: BlockItemSummary, guard: GuardAddress, t
   ) {
     throw new Error("the CCD that left the guard isn't exactly the payment it logged");
   }
-  return { entrypoint, paid: p };
+  return { entrypoint, paid: p, expiresAtMs: expiryOf(entrypoint, Buffer.from(Parameter.toHexString(ran.message), "hex")) };
+}
+
+/** The request's expiry from the guard's parameter. `pay` takes the request,
+ * 89 bytes: the token id (a length byte, 8, then 8 bytes), pay_to, amount,
+ * reference and expires_at. `approve` takes the stored payload: the request
+ * id, then the same. The guard reads nothing else, so anything else here
+ * isn't a call it ran. */
+function expiryOf(entrypoint: "pay" | "approve", bytes: Buffer): bigint {
+  const at = entrypoint === "pay" ? 0 : 8;
+  if (bytes.length !== at + 89 || bytes[at] !== 8) {
+    throw new Error(`the guard's ${entrypoint} parameter doesn't read`);
+  }
+  return bytes.readBigUInt64LE(at + 81);
+}
+
+/** Why a payment can no longer buy its resource at chain time `nowMs` (the
+ * request it paid has expired, and when), or null while it can. The x402
+ * reference names the resource and its terms, not the moment, so every
+ * later challenge for the same thing at the same price has the same one,
+ * and an old payment would match it. What bounds a payment is its
+ * request's expiry, which the tool set from the challenge's
+ * `maxTimeoutSeconds`: past it the guard would no longer pay the request,
+ * and the payment buys nothing either, as an x402 authorization past its
+ * `validBefore`. The guard's own rule: expired once `now >= expires_at`. */
+export function expiredProblem(expiresAtMs: bigint, nowMs: number): string | null {
+  if (BigInt(Math.floor(nowMs)) < expiresAtMs) {
+    return null;
+  }
+  return `the request it paid expired at ${new Date(Number(expiresAtMs)).toISOString()}`;
 }
 
 // ---- x402 -----------------------------------------------------------------
@@ -254,7 +292,8 @@ export interface SettleDeps {
   /** The guard's agent, as the guard names it: the one account whose key
    * can claim the guard's payments. */
   agent: string;
-  node: { status(txHash: string): Promise<ItemStatus>; accountInfo(address: string): Promise<AccountInfo> };
+  /** `chainTimeMs` is chain time, which payments expire by. */
+  node: { status(txHash: string): Promise<ItemStatus>; accountInfo(address: string): Promise<AccountInfo>; chainTimeMs(): Promise<number> };
 }
 
 type Checked = { ok: true; txHash: string } | { ok: false; reason: string; message: string; txHash: string };
@@ -328,15 +367,27 @@ async function check(body: unknown, deps: SettleDeps): Promise<Checked> {
   if (TransactionHash.toHexString(status.summary.hash) !== txHash) {
     return no("unexpected_verify_error", "our node answered for another transaction", txHash);
   }
-  let paid: Paid;
+  let made: GuardPayment;
   try {
-    paid = guardPaymentOf(status.summary, deps.guard, deps.types).paid;
+    made = guardPaymentOf(status.summary, deps.guard, deps.types);
   } catch (e) {
     return no("invalid_transaction_state", (e as Error).message, txHash);
   }
-  const mismatch = paymentMismatch(paid, req, reference);
+  const mismatch = paymentMismatch(made.paid, req, reference);
   if (mismatch !== null) {
     return no(mismatch.reason, mismatch.message, txHash);
+  }
+  // A payment answers its own challenge only: without this, a facilitator
+  // that doesn't remember an old payment would settle it again.
+  let now: number;
+  try {
+    now = await deps.node.chainTimeMs();
+  } catch (e) {
+    return no("unexpected_verify_error", `our node's time: ${(e as Error).message}`, txHash);
+  }
+  const late = expiredProblem(made.expiresAtMs, now);
+  if (late !== null) {
+    return no(`${PREFIX}_expired`, `${late}, so the payment can no longer buy the resource`, txHash);
   }
   // Last, so a payment that doesn't match says so first.
   if (!claimShape(payload.claim)) {

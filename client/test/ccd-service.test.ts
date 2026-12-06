@@ -432,7 +432,7 @@ function paidSummary(hash: string, reference: Uint8Array) {
             instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(BOB) },
             amount: CcdAmount.zero(),
             contractVersion: 1,
-            message: Parameter.empty(),
+            message: guardParameter("pay"),
             receiveName: ReceiveName.fromString("ccd_spend_guard.pay"),
             events: [ContractEvent.fromHexString(paid)],
           },
@@ -440,6 +440,17 @@ function paidSummary(hash: string, reference: Uint8Array) {
       },
     },
   };
+}
+
+/** The guard's parameter for `pay`, or `approve` (the request id first), as
+ * the facilitator reads it: its size, the token id's length byte and the
+ * expiry, here far past every chain time these tests use. */
+function guardParameter(entrypoint: string, expiresAtMs = 4_102_444_800_000n): Parameter.Type {
+  const b = Buffer.alloc(entrypoint === "approve" ? 97 : 89);
+  const at = entrypoint === "approve" ? 8 : 0;
+  b[at] = 8;
+  b.writeBigUInt64LE(expiresAtMs, at + 81);
+  return Parameter.fromBuffer(b);
 }
 
 function mockClient(over: { genesis?: string; pub?: string; sentHash?: string; status?: unknown } = {}) {

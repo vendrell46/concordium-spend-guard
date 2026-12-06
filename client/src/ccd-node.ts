@@ -294,7 +294,7 @@ export type FacilitatorGrpcLike = GrpcLike &
 export function grpcFacilitatorNode(
   client: FacilitatorGrpcLike,
   guard: GuardAddress,
-): FacilitatorNode & { status(txHash: string): Promise<ItemStatus> } {
+): FacilitatorNode & { status(txHash: string): Promise<ItemStatus>; chainTimeMs(): Promise<number> } {
   const guardNode = grpcGuardNode(client, guard);
   const sender = grpcSenderNode(client);
   return {
@@ -309,6 +309,7 @@ export function grpcFacilitatorNode(
       return ours;
     },
     status: sender.status,
+    chainTimeMs: guardNode.chainTimeMs,
   };
 }
 
