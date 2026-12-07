@@ -582,6 +582,62 @@ test("verify and settle (n18): a payment whose request has expired buys nothing,
   });
 });
 
+test("verify and settle (n19): a request set to outlast its challenge buys nothing, so a buyer that calls the guard itself can't stretch one payment over seven days", async () => {
+  // Our tool sets a request's expiry to chain time plus the challenge's
+  // maxTimeoutSeconds (60 s here); a buyer calling the guard directly can
+  // choose any expiry up to seven days ahead. A minute of slack covers two
+  // nodes' clocks.
+  const T = 60_000n;
+  const SLACK = 60_000n;
+  for (const entrypoint of ["pay", "approve"]) {
+    const at = (expires: bigint) =>
+      paying({ entrypoint, events: [paid({ mode: entrypoint === "approve" ? 1 : 0 })], parameter: guardParameter(entrypoint, expires) });
+    // At the bound: valid, and it settles.
+    const edge = deps(final(at(BigInt(NOW) + T + SLACK)));
+    assert.deepEqual(await verifyPayment(body(), edge), { isValid: true, payer: "<1,7>" }, entrypoint);
+    assert.deepEqual(await settlePayment(body(), { ...edge, store: memoryStore() }), { success: true, payer: "<1,7>", transaction: HASH, network: TESTNET });
+    // A millisecond past it, and seven days out: refused by both, before
+    // the claim is checked, and nothing is recorded.
+    for (const expires of [BigInt(NOW) + T + SLACK + 1n, BigInt(NOW) + 7n * 86_400_000n]) {
+      const message = `the request it paid expires at ${new Date(Number(expires)).toISOString()}, more than the challenge's 60 s after our node's time, so the payment would outlast the challenge`;
+      const d = deps(final(at(expires)));
+      assert.deepEqual(
+        await verifyPayment(body(), d),
+        { isValid: false, invalidReason: "invalid_exact_concordium_guard_expiry_too_late", invalidMessage: message, payer: "<1,7>" },
+        `${entrypoint} expiring at ${expires}`,
+      );
+      const store = memoryStore();
+      assert.deepEqual(await settlePayment(body(), { ...d, store }), {
+        success: false,
+        errorReason: "invalid_exact_concordium_guard_expiry_too_late",
+        errorMessage: message,
+        transaction: HASH,
+        network: TESTNET,
+      });
+      assert.equal(store.claim(HASH), true, "nothing was recorded");
+      assert.deepEqual(d.keyLooks, []);
+    }
+  }
+  // The bound is the challenge's own timeout: at 300 s, six minutes out is
+  // good and a millisecond more isn't.
+  const req = { ...REQ, maxTimeoutSeconds: 300 };
+  const reference = Buffer.from(challengeReference(2, RESOURCE, req)).toString("hex");
+  const out = (ms: bigint) => deps(final(paying({ events: [paid({ reference })], parameter: guardParameter("pay", BigInt(NOW) + ms) })));
+  assert.deepEqual(await verifyPayment(body({ req }), out(360_000n)), { isValid: true, payer: "<1,7>" });
+  const beyond = await verifyPayment(body({ req }), out(360_001n));
+  assert.equal(beyond.invalidReason, "invalid_exact_concordium_guard_expiry_too_late");
+  assert.match(String(beyond.invalidMessage), /more than the challenge's 300 s after/);
+  // Past what Date can show, the time is given in ms; still a refusal.
+  for (const [expires, shown] of [
+    [8_640_000_000_000_000n, "+275760-09-13T00:00:00.000Z"],
+    [8_640_000_000_000_001n, "8640000000000001 ms"],
+    [2n ** 64n - 1n, "18446744073709551615 ms"],
+  ] as const) {
+    const far = await verifyPayment(body(), deps(final(paying({ parameter: guardParameter("pay", expires) }))));
+    assert.equal(far.invalidMessage, `the request it paid expires at ${shown}, more than the challenge's 60 s after our node's time, so the payment would outlast the challenge`);
+  }
+});
+
 test("guardPaymentOf (n18): the request's expiry is read from the call's parameter, and a parameter the guard wouldn't read isn't one of its payments", async () => {
   assert.equal(guardPaymentOf(paying(), GUARD, types).expiresAtMs, EXPIRES);
   assert.equal(guardPaymentOf(paying({ entrypoint: "approve" }), GUARD, types).expiresAtMs, EXPIRES);

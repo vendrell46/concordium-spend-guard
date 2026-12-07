@@ -244,8 +244,9 @@ const MAINNET_GENESIS = `9dd9ca4d19e9393877d2c44b70f89acb${"00".repeat(16)}`;
 // Chain time such that a 600 s expiry lands on the vectors' Paid event.
 /** The guard's parameter for `pay`, or `approve` (the request id first), as
  * the facilitator reads it: its size, the token id's length byte and the
- * expiry, here far past every chain time these tests use. */
-function guardParameter(entrypoint: string, expiresAtMs = 4_102_444_800_000n): Parameter.Type {
+ * expiry, here as our tool would set it for a challenge of 60 s, made 20 s
+ * before these tests' chain time. */
+function guardParameter(entrypoint: string, expiresAtMs = BigInt(CHAIN_MS) + 40_000n): Parameter.Type {
   const b = Buffer.alloc(entrypoint === "approve" ? 97 : 89);
   const at = entrypoint === "approve" ? 8 : 0;
   b[at] = 8;
@@ -329,8 +330,19 @@ const payee = (network = TESTNET) => new Map([[5n, entryBytes(payeeCard(network)
 const PAYEE_EXT = (network = TESTNET) => payeeExtension(5n, payeeCard(network));
 const ASKED = "https://api.example.test/data";
 
-/** `entries` answers `agentOf` by token id; `entry` answers any other. */
-function client(over: { genesis?: string; balance?: bigint; events?: string[]; entry?: Buffer; entries?: Map<bigint, Buffer> } = {}) {
+/** The parameter of the last transaction the facilitator mock was handed:
+ * what the tool asked the guard, its expiry included. */
+function sentParameter(seen: string[]): Parameter.Type | undefined {
+  const last = seen.at(-1);
+  return last === undefined ? undefined : (Transaction.fromJSONString(last, Transaction.signableFromJSON).payload as { message: Parameter.Type }).message;
+}
+
+/** `entries` answers `agentOf` by token id; `entry` answers any other.
+ * `sent` gives the parameter of the transaction the node reports, if the
+ * tool sent one; otherwise it reports a payment made earlier. */
+function client(
+  over: { genesis?: string; balance?: bigint; events?: string[]; entry?: Buffer; entries?: Map<bigint, Buffer>; sent?: () => Parameter.Type | undefined } = {},
+) {
   const guardAddr = ContractAddress.create(1n, 7n);
   const calls: string[] = [];
   let looks = 0;
@@ -408,7 +420,7 @@ function client(over: { genesis?: string; balance?: bigint; events?: string[]; e
                   instigator: { type: "AddressAccount", address: AccountAddress.fromBase58(BOB) },
                   amount: CcdAmount.zero(),
                   contractVersion: 1,
-                  message: guardParameter("pay"),
+                  message: over.sent?.() ?? guardParameter("pay"),
                   receiveName: ReceiveName.fromString("ccd_spend_guard.pay"),
                   events: (over.events ?? [paidEvent]).map((e) => ContractEvent.fromHexString(e)),
                 },
@@ -532,10 +544,15 @@ test("x402 end to end: the tool pays, and our facilitator verifies and settles i
   ]) {
     const resource = { url: "https://api.example.test/data", mimeType: "application/json" };
     const accepted = { scheme: "exact", network, amount: "1500000", asset: "CCD", payTo: BOB, maxTimeoutSeconds: 60, extra: { feePayer: SPONSOR, agentRegistry: "<12802,0>", agentTokenId: "5" } };
-    const c = client({ genesis, events: [paidWith(challengeReference(2, resource, accepted))], entries: payee(network) });
-    const run = await startCcdPay(settings, { client: c.client as never, schema, facilitator: cosigning().facilitator, signer: agentSigner() });
+    // The node reports the transaction the tool sent, its expiry included.
+    const f = cosigning();
+    const c = client({ genesis, events: [paidWith(challengeReference(2, resource, accepted))], entries: payee(network), sent: () => sentParameter(f.seen) });
+    const run = await startCcdPay(settings, { client: c.client as never, schema, facilitator: f.facilitator, signer: agentSigner() });
     const r = await run({ x402: { x402Version: 2, resource, accepts: [accepted], extensions: PAYEE_EXT(network) }, url: ASKED });
     assert.equal(r.status, "paid", r.text);
+    // The request expires with the challenge: chain time plus its 60 s,
+    // which our facilitator accepts (n19).
+    assert.equal(Buffer.from(Parameter.toBuffer(sentParameter(f.seen)!)).readBigUInt64LE(81), BigInt(CHAIN_MS) + 60_000n);
     const m = /\nx402 PAYMENT-SIGNATURE ([A-Za-z0-9+/=]+)$/.exec(r.text);
     assert.ok(m, r.text);
     const payment = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));

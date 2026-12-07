@@ -444,8 +444,9 @@ function paidSummary(hash: string, reference: Uint8Array) {
 
 /** The guard's parameter for `pay`, or `approve` (the request id first), as
  * the facilitator reads it: its size, the token id's length byte and the
- * expiry, here far past every chain time these tests use. */
-function guardParameter(entrypoint: string, expiresAtMs = 4_102_444_800_000n): Parameter.Type {
+ * expiry, here as our tool sets it: this mock's chain time plus the tests'
+ * `maxTimeoutSeconds`, 60 s. */
+function guardParameter(entrypoint: string, expiresAtMs = 1_795_000_060_000n): Parameter.Type {
   const b = Buffer.alloc(entrypoint === "approve" ? 97 : 89);
   const at = entrypoint === "approve" ? 8 : 0;
   b[at] = 8;

@@ -20,6 +20,11 @@
 //   challenge for the same thing at the same price has the same one: the
 //   expiry, set from the challenge's `maxTimeoutSeconds`, is what keeps an
 //   old payment from buying it again;
+// - and that expiry is no later than the challenge allows
+//   (`lifetimeProblem`): our tool sets it to chain time plus
+//   `maxTimeoutSeconds`, but a buyer that calls the guard itself can choose
+//   up to the guard's seven days, and its payment would otherwise match
+//   every challenge for the same thing at the same price until then;
 // - the payload's `claim` is the guard's agent's signature over the hash
 //   (ccd-x402.ts), checked against the agent's keys on chain. The hash is
 //   public once the payment is final, so without it anyone watching the
@@ -166,6 +171,32 @@ export function expiredProblem(expiresAtMs: bigint, nowMs: number): string | nul
     return null;
   }
   return `the request it paid expired at ${new Date(Number(expiresAtMs)).toISOString()}`;
+}
+
+/** How much later than chain time plus `maxTimeoutSeconds` a request may
+ * expire: the tool read its chain time from its own node, a moment before
+ * ours, and two nodes' last finalized blocks can differ by a few seconds. */
+export const EXPIRY_SLACK_MS = 60_000n;
+
+/** The latest time JavaScript's Date can show. */
+const DATE_MAX_MS = 8_640_000_000_000_000n;
+
+/** Why a payment's request lasts longer than the challenge it answers
+ * allows (it expires more than `maxTimeoutSeconds`, plus the slack, after
+ * chain time `nowMs`), or null. Our tool sets a request's expiry to chain
+ * time plus `maxTimeoutSeconds`, so its payments always pass. A buyer that
+ * calls the guard itself can choose any expiry up to the guard's seven
+ * days; without this, a facilitator that doesn't remember the payment would
+ * settle it again for every challenge of the same resource and price until
+ * then. With it, such a payment is good only in its last `maxTimeoutSeconds`,
+ * as one the tool made. */
+export function lifetimeProblem(expiresAtMs: bigint, nowMs: number, maxTimeoutSeconds: number): string | null {
+  const latest = BigInt(Math.floor(nowMs)) + BigInt(maxTimeoutSeconds) * 1000n + EXPIRY_SLACK_MS;
+  if (expiresAtMs <= latest) {
+    return null;
+  }
+  const at = expiresAtMs <= DATE_MAX_MS ? new Date(Number(expiresAtMs)).toISOString() : `${expiresAtMs} ms`;
+  return `the request it paid expires at ${at}, more than the challenge's ${maxTimeoutSeconds} s after our node's time`;
 }
 
 // ---- x402 -----------------------------------------------------------------
@@ -388,6 +419,12 @@ async function check(body: unknown, deps: SettleDeps): Promise<Checked> {
   const late = expiredProblem(made.expiresAtMs, now);
   if (late !== null) {
     return no(`${PREFIX}_expired`, `${late}, so the payment can no longer buy the resource`, txHash);
+  }
+  // requirementsProblem has checked maxTimeoutSeconds is a whole number of
+  // seconds, at most the guard's seven days.
+  const long = lifetimeProblem(made.expiresAtMs, now, req.maxTimeoutSeconds as number);
+  if (long !== null) {
+    return no(`${PREFIX}_expiry_too_late`, `${long}, so the payment would outlast the challenge`, txHash);
   }
   // Last, so a payment that doesn't match says so first.
   if (!claimShape(payload.claim)) {
