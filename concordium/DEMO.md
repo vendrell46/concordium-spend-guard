@@ -25,6 +25,8 @@ Then `demo approve list`. The guard still holds request 1, the 3 CCD request of 
 
 **Scene 3 has five minutes.** The seller's 402 gives `maxTimeoutSeconds: 300`, and the held request expires with it: the person approves, and the agent claims, before the `expires` time the held answer prints. On 6 Dec it took 26 seconds from the buy to the claim. If it runs out, start scene 3 again with a fresh `demo buy`.
 
+**Retakes.** A full take pays 3 CCD from the guard: 1 in scene 2 and 2 in scene 3. The guard held 34.5 CCD on 7 Dec, so about eleven takes fit. The 20 CCD daily cap counts only what the guard pays on its own (scene 2's 1 CCD), so it doesn't stop a retake.
+
 Never on screen: the role files, the `demo/` folder beside them (the settle token), and a terminal's environment.
 
 ## Scene 1: a look-alike can't get paid (about 40 s)

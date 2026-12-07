@@ -1,7 +1,7 @@
 {
-  "name": "near-spend-guard-client",
+  "name": "concordium-spend-guard-client",
   "version": "0.1.0",
-  "description": "The agent's side of near-spend-guard",
+  "description": "The agent's side of concordium-spend-guard, and of near-spend-guard, which it started from",
   "private": true,
   "license": "MIT OR Apache-2.0",
   "type": "module",
