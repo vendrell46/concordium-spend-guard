@@ -20,7 +20,7 @@ import {
 } from "./ccd-guard.ts";
 import type { CcdSubmission, GuardAddress, GuardNode } from "./ccd-node.ts";
 import type { ItemStatus } from "./ccd-send.ts";
-import { expiredProblem, guardPaymentOf, paymentMismatch } from "./ccd-settle.ts";
+import { expiredProblem, guardPaymentOf, lifetimeProblem, paymentMismatch } from "./ccd-settle.ts";
 import { plain, printable } from "./display.ts";
 import {
   type BuyerIdentity,
@@ -723,10 +723,10 @@ async function x402Extensions(
  * exactly as our facilitator's `/verify` will check it (ccd-settle.ts): a
  * final `pay` or `approve` of this guard that made one payment, and that
  * payment is this challenge's (payee, amount, agent and reference), and its
- * request hasn't expired. So a claim is signed only for a payment the
- * facilitator will honour, and never for a hash someone merely hands the
- * agent. Throws, saying why, for anything else: nothing moves here either
- * way. */
+ * request hasn't expired and isn't set to outlast the challenge. So a claim
+ * is signed only for a payment the facilitator will honour, and never for a
+ * hash someone merely hands the agent. Throws, saying why, for anything
+ * else: nothing moves here either way. */
 async function claimPaid(
   txHash: string,
   from: { resource: unknown; accepted: Record<string, unknown>; reference: string },
@@ -774,6 +774,15 @@ async function claimPaid(
   const late = expiredProblem(made.expiresAtMs, deps.now);
   if (late !== null) {
     throw new Error(`transaction ${txHash} paid an earlier request: ${late}`);
+  }
+  // As /verify will: a request set to outlast this challenge was made by
+  // calling the guard directly (our tool sets the expiry from the
+  // challenge), and the facilitator refuses it. requestFromChallenge has
+  // checked maxTimeoutSeconds is a whole number of seconds, at most seven
+  // days.
+  const long = lifetimeProblem(made.expiresAtMs, deps.now, from.accepted.maxTimeoutSeconds as number);
+  if (long !== null) {
+    throw new Error(`transaction ${txHash} paid a request set to outlast this challenge: ${long}`);
   }
   const how = made.entrypoint === "approve" ? "approved and paid" : "paid";
   const lines = [

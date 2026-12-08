@@ -885,8 +885,9 @@ function summaryOf(o: {
 
 /** The guard's parameter for `pay`, or `approve` (the request id first), as
  * the facilitator reads it: its size, the token id's length byte and the
- * expiry, here far past every chain time these tests use. */
-function guardParameter(entrypoint: string, expiresAtMs = 4_102_444_800_000n): Parameter.Type {
+ * expiry, here as our tool sets it for the default challenge (600 s) at
+ * these tests' chain time, TYPICAL_NOW. */
+function guardParameter(entrypoint: string, expiresAtMs = BigInt(TYPICAL.expiresAtMs)): Parameter.Type {
   const b = Buffer.alloc(entrypoint === "approve" ? 97 : 89);
   const at = entrypoint === "approve" ? 8 : 0;
   b[at] = 8;
@@ -969,6 +970,51 @@ test("x402 with paid_tx (n18): a payment whose request has expired paid an earli
   const r = await ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, claim, status: live });
   assert.equal(r.status, "paid");
   assert.deepEqual(claims, [claimMessage(TESTNET, PAID_TX)]);
+});
+
+test("x402 with paid_tx (n19): a request set to outlast the challenge was made by calling the guard directly, so no claim is signed, as our facilitator would refuse it", async () => {
+  // Our tool sets a request's expiry to chain time plus the challenge's
+  // maxTimeoutSeconds (600 s by default here); a buyer calling the guard
+  // itself can choose up to seven days. The facilitator allows a minute of
+  // slack for two nodes' clocks, and so does the tool.
+  const { node } = mockNode({ view: ok(returned("view", "typical")) }, TYPICAL_NOW);
+  const c = x402Challenge();
+  const now = BigInt(TYPICAL_NOW);
+  for (const entrypoint of ["approve", "pay"]) {
+    const mode = entrypoint === "pay" ? 0 : 1;
+    const status = (expiresAtMs: bigint) => statusOf(finalized(summaryOf({ entrypoint, events: [paidEvent(c, { mode })], expiresAtMs }))).status;
+    // At the bound it is claimed.
+    claims.length = 0;
+    const r = await ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, claim, status: status(now + 660_000n) });
+    assert.equal(r.status, "paid", entrypoint);
+    assert.deepEqual(claims, [claimMessage(TESTNET, PAID_TX)], entrypoint);
+    // A millisecond past it, and seven days out: refused, and nothing signed.
+    for (const expiresAtMs of [now + 660_001n, now + 7n * 86_400_000n]) {
+      const none = sender(new Error("must not be called"));
+      claims.length = 0;
+      await assert.rejects(
+        ccdPay({ x402: c, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: none.sender, claim, status: status(expiresAtMs) }),
+        new RegExp(
+          `^Error: transaction ${PAID_TX} paid a request set to outlast this challenge: the request it paid expires at ${new Date(Number(expiresAtMs)).toISOString().replace(/\./g, "\\.")}, more than the challenge's 600 s after our node's time$`,
+        ),
+        `${entrypoint} expiring at ${expiresAtMs}`,
+      );
+      assert.deepEqual(claims, [], `${entrypoint} expiring at ${expiresAtMs}`);
+      assert.deepEqual(none.sent, []);
+    }
+  }
+  // The bound is this challenge's own timeout: at 60 s, two minutes out is
+  // claimed and a millisecond more isn't.
+  const short = x402Challenge({ maxTimeoutSeconds: 60 });
+  const at = (ms: bigint) => statusOf(finalized(summaryOf({ events: [paidEvent(short)], expiresAtMs: now + ms }))).status;
+  claims.length = 0;
+  const ok60 = await ccdPay({ x402: short, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, claim, status: at(120_000n) });
+  assert.equal(ok60.status, "paid");
+  await assert.rejects(
+    ccdPay({ x402: short, paid_tx: PAID_TX }, { guard: GUARD, node, schema, sponsor: ALICE, sender: sender(new Error("no")).sender, claim, status: at(120_001n) }),
+    /paid a request set to outlast this challenge: .*more than the challenge's 60 s after our node's time$/,
+  );
+  assert.equal(claims.length, 1);
 });
 
 test("x402 with paid_tx: anything but this challenge's payment by the guard is refused before the claim is signed", async () => {

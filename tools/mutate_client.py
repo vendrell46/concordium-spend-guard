@@ -328,6 +328,10 @@ MUTANTS = {
     "ccd-pay.ts": [
         ("ccd n18 claim expiry unchecked", "  if (late !== null) {\n    throw new Error(`transaction ${txHash} paid an earlier request", "  if (false) {\n    throw new Error(`transaction ${txHash} paid an earlier request"),
         ("ccd n18 claim at time zero", "status: deps.status, now });", "status: deps.status, now: 0 });"),
+        ("ccd n19 claim lifetime unchecked", "  if (long !== null) {\n    throw new Error(`transaction ${txHash} paid a request set to outlast", "  if (false) {\n    throw new Error(`transaction ${txHash} paid a request set to outlast"),
+        ("ccd n19 claim bound by the guard's week", "lifetimeProblem(made.expiresAtMs, deps.now, from.accepted.maxTimeoutSeconds as number)", "lifetimeProblem(made.expiresAtMs, deps.now, 604_800)"),
+        ("ccd n19 claim bound by the local clock", "lifetimeProblem(made.expiresAtMs, deps.now,", "lifetimeProblem(made.expiresAtMs, Date.now(),"),
+        ("ccd n19 claim refusal without the reason", "paid a request set to outlast this challenge: ${long}`", "paid a request set to outlast this challenge`"),
         ("ccd n11 pay x402 without a claim signer", "    if (claim === undefined) {", "    if (false) {"),
         ("ccd n11 pay no echo", "let extensions = echoExtensions(asked, buyer);", "let extensions = undefined;"),
         ("ccd n11 pay buyer dropped", "let extensions = echoExtensions(asked, buyer);", "let extensions = echoExtensions(asked, null);"),
