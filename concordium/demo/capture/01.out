@@ -1,0 +1,5 @@
+1796781964.778	GET http://127.0.0.1:8404/report: 402
+1796781964.778	  asks 1000000 microCCD for agent 1491, paid to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781964.778	  buyer badge: required
+1796781964.778	  payee card: shown; resource http://127.0.0.1:8403/report
+1796781965.006	x402-buy: the payee's card doesn't back this server (the 402 from http://127.0.0.1:8404 sells a resource at http://127.0.0.1:8403/report): nothing was paid

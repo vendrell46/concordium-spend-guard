@@ -1,0 +1,5 @@
+1796781965.669	GET http://127.0.0.1:8405/report: 402
+1796781965.669	  asks 1000000 microCCD for agent 1491, paid to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781965.669	  buyer badge: required
+1796781965.669	  payee card: shown; resource http://127.0.0.1:8405/report
+1796781966.004	x402-buy: the payee's card doesn't back this server (agent 1491's card lists http://127.0.0.1:8403, not http://127.0.0.1:8405): nothing was paid

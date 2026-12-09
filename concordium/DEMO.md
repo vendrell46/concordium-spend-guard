@@ -2,7 +2,7 @@
 
 About four minutes on testnet, in five scenes. Every process runs through [`client/deploy/ccd-demo.ts`](../client/deploy/ccd-demo.ts), which starts it with a fresh environment, its own settings from [`testnet.json`](testnet.json) and at most one key, its own role's. The seller, the look-alikes and the record read no key; `csg-approve` reads the approver's from its file only after the person types the request number back.
 
-The outputs below are from the dry run of 6 Dec on testnet: every scene through the launcher, in about two minutes of commands ([On testnet](README.md#on-testnet)). Hashes and request numbers will differ on the day. Scenes 2 and 3 ran again on 8 Dec, on the code with the facilitator's bound on a request's lifetime: the same lines, as requests 16 to 18, 13 seconds from the buy to the claim.
+The outputs below are from the dry run of 6 Dec on testnet: every scene through the launcher, in about two minutes of commands ([On testnet](README.md#on-testnet)). Hashes and request numbers will differ on the day. Scenes 2 and 3 ran again on 8 Dec, on the code with the facilitator's bound on a request's lifetime: the same lines, as requests 16 to 18, 13 seconds from the buy to the claim. All five ran again on 9 Dec, as requests 19 to 21, and were recorded: [demo/](demo/README.md).
 
 ## Before recording (off camera)
 
@@ -25,7 +25,7 @@ Then `demo approve list`. The guard still holds request 1, the 3 CCD request of 
 
 **Scene 3 has five minutes.** The seller's 402 gives `maxTimeoutSeconds: 300`, and the held request expires with it: the person approves, and the agent claims, before the `expires` time the held answer prints. On 6 Dec it took 26 seconds from the buy to the claim. If it runs out, start scene 3 again with a fresh `demo buy`.
 
-**Retakes.** A full take pays 3 CCD from the guard: 1 in scene 2 and 2 in scene 3. The guard held 30.5 CCD on 8 Dec, so about ten takes fit. The 20 CCD daily cap counts only what the guard pays on its own (scene 2's 1 CCD), so it doesn't stop a retake.
+**Retakes.** A full take pays 3 CCD from the guard: 1 in scene 2 and 2 in scene 3. The guard held 27.5 CCD on 9 Dec, so about nine takes fit. The 20 CCD daily cap counts only what the guard pays on its own (scene 2's 1 CCD), so it doesn't stop a retake.
 
 Never on screen: the role files, the `demo/` folder beside them (the settle token), and a terminal's environment.
 

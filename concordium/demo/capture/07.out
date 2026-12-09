@@ -1,0 +1,9 @@
+1796781995.183	GET http://127.0.0.1:8403/report: 402
+1796781995.183	  asks 10000000 microCCD for agent 1491, paid to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781995.183	  buyer badge: required
+1796781995.183	  payee card: shown; resource http://127.0.0.1:8403/report
+1796782002.264	pay: refused
+1796782002.264	  refused (AbovePerPaymentMax): nothing was sent or reserved (request 21)
+1796782002.264	  x402 reference 293285dbb1e6027edef4cc64cb558e05bde54492a4d96027ae6ef129477ee091
+1796782002.264	  transaction b015a930b7270043471cbacbc034a18d721d880ba25ad8449d19b883c20dd441
+1796782002.264	x402-buy: the tool gave no PAYMENT-SIGNATURE, so there is nothing to retry with

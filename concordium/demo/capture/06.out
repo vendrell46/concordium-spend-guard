@@ -1,0 +1,12 @@
+1796781991.403	GET http://127.0.0.1:8403/report: 402
+1796781991.403	  asks 2000000 microCCD for agent 1491, paid to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781991.403	  buyer badge: required
+1796781991.403	  payee card: shown; resource http://127.0.0.1:8403/report
+1796781991.880	pay (claiming adc74a235847cdb0c50ae0a0878fc4050968bae1640b8d447df1aeebb530c06e): paid
+1796781991.880	  paid: request 20 was approved and paid, 2 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj (agent 1491); nothing was paid again
+1796781991.880	  x402 reference f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e
+1796781991.880	  transaction adc74a235847cdb0c50ae0a0878fc4050968bae1640b8d447df1aeebb530c06e
+1796781991.881	  x402 PAYMENT-SIGNATURE <base64>
+1796781992.393	GET http://127.0.0.1:8403/report with PAYMENT-SIGNATURE: 200
+1796781992.393	  PAYMENT-RESPONSE {"success":true,"payer":"<13159,0>","transaction":"adc74a235847cdb0c50ae0a0878fc4050968bae1640b8d447df1aeebb530c06e","network":"ccd:4221332d34e1694168c2a0c0b3fd0f27"}
+1796781992.394	  {\"report\":\"Paid through a spend guard, to the wallet the registry holds for the seller.\"}

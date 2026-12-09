@@ -1,0 +1,5 @@
+1796782004.958	GET http://127.0.0.1:8403/report: 402
+1796782004.958	  asks 1000000 microCCD for agent 1491, paid to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796782004.958	  buyer badge: required
+1796782004.958	  payee card: shown; resource http://127.0.0.1:8403/report
+1796782005.338	x402-buy: transaction e3d67ccd97e8720387a699b5167fb2fb82a6b8eb61b84567bdd5c0cb9ec692f4 paid an earlier request: the request it paid expired at 2026-12-08T02:14:41.033Z

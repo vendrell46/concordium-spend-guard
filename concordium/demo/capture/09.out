@@ -1,0 +1,20 @@
+1796782010.366	# Record of guard <13159,0>
+1796782010.366	
+1796782010.366	Network `ccd:4221332d34e1694168c2a0c0b3fd0f27`, through block 51861411 (`16023dba...`, 2026-12-09T02:06:43.470Z). Format `concordium-spend-guard/record/v1`.
+1796782010.366	
+1796782010.366	**Complete:** every check below passed.
+1796782010.366	
+1796782010.366	## Checks
+1796782010.366	
+1796782010.366	| Check | Result | Detail |
+1796782010.366	| --- | --- | --- |
+1796782010.366	| It starts at the guard's creation | ok | created by 3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM |
+1796782010.366	| Every event reads | ok | 32 events, each of a known kind and size |
+1796782010.366	| Every transaction the roles sent was read | ok | 2 accounts, each with all it sent by its nonce |
+1796782010.366	| Every request is here, once, in order | ok | requests 0 to 21 |
+1796782010.366	| What waits is what the record holds | ok | waiting: 1 |
+1796782010.366	| The balance is what came in less what went out | ok | 50 CCD in, 0 CCD withdrawn, 22.5 CCD paid, 27.5 CCD held |
+1796782010.366	| The rules the record ends with are the guard's | ok | agent 3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb, approver 3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM, registry <12802,0>, not paused |
+1796782010.366	| Every transaction listed is on the node | ok | 0 listed after the last block |
+1796782010.366	
+1796782010.366	## Accounts

@@ -1,6 +1,6 @@
 # Record of guard <13159,0>
 
-Network `ccd:4221332d34e1694168c2a0c0b3fd0f27`, through block 51818355 (`77c6d425...`, 2026-12-08T02:11:23.033Z). Format `concordium-spend-guard/record/v1`.
+Network `ccd:4221332d34e1694168c2a0c0b3fd0f27`, through block 51861557 (`e9bf3604...`, 2026-12-09T02:11:35.470Z). Format `concordium-spend-guard/record/v1`.
 
 **Complete:** every check below passed.
 
@@ -9,11 +9,11 @@ Network `ccd:4221332d34e1694168c2a0c0b3fd0f27`, through block 51818355 (`77c6d42
 | Check | Result | Detail |
 | --- | --- | --- |
 | It starts at the guard's creation | ok | created by 3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM |
-| Every event reads | ok | 28 events, each of a known kind and size |
+| Every event reads | ok | 32 events, each of a known kind and size |
 | Every transaction the roles sent was read | ok | 2 accounts, each with all it sent by its nonce |
-| Every request is here, once, in order | ok | requests 0 to 18 |
+| Every request is here, once, in order | ok | requests 0 to 21 |
 | What waits is what the record holds | ok | waiting: 1 |
-| The balance is what came in less what went out | ok | 50 CCD in, 0 CCD withdrawn, 19.5 CCD paid, 30.5 CCD held |
+| The balance is what came in less what went out | ok | 50 CCD in, 0 CCD withdrawn, 22.5 CCD paid, 27.5 CCD held |
 | The rules the record ends with are the guard's | ok | agent 3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb, approver 3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM, registry <12802,0>, not paused |
 | Every transaction listed is on the node | ok | 0 listed after the last block |
 
@@ -21,13 +21,13 @@ Network `ccd:4221332d34e1694168c2a0c0b3fd0f27`, through block 51818355 (`77c6d42
 
 | Account | Roles held | Transactions read | Sent, by its nonce |
 | --- | --- | --- | --- |
-| `3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM` | owner, approver | 18 | 18 |
-| `3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb` | agent | 19 | 19 |
+| `3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM` | owner, approver | 19 | 19 |
+| `3WKk8aPVRYFPx4DWgffRzcYGsQmZRH9jCsYcNdUHnsZGaVAmMb` | agent | 22 | 22 |
 
 ## Money
 
-Deposited 50 CCD; withdrawn 0 CCD; paid on its own 6.5 CCD, after approval 13 CCD; held now 30.5 CCD.
-Fees for the guard's transactions: 144.542736 CCD by `3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM`; 354.608037 CCD by `3AUwX4pjUj7e35KxGypzVc3wkFnTx4nhE1s4ewo5DAGhhpMjYW`.
+Deposited 50 CCD; withdrawn 0 CCD; paid on its own 7.5 CCD, after approval 15 CCD; held now 27.5 CCD.
+Fees for the guard's transactions: 167.490455 CCD by `3Zzd2HYNqcTLY5JyQEtNNSvDShsK2fqGz9oQSHGPp9wUBKjzKM`; 413.810373 CCD by `3AUwX4pjUj7e35KxGypzVc3wkFnTx4nhE1s4ewo5DAGhhpMjYW`.
 
 ## Requests
 
@@ -52,6 +52,9 @@ Fees for the guard's transactions: 144.542736 CCD by `3Zzd2HYNqcTLY5JyQEtNNSvDSh
 | 16 | 2026-12-08T02:09:47.033Z | [`e3d67ccd...`](https://ccdexplorer.io/testnet/transaction/e3d67ccd97e8720387a699b5167fb2fb82a6b8eb61b84567bdd5c0cb9ec692f4) | 1491 | `38ceEmFs...` | 1 CCD | paid | Paid: 1 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj ([`e3d67ccd...`](https://ccdexplorer.io/testnet/transaction/e3d67ccd97e8720387a699b5167fb2fb82a6b8eb61b84567bdd5c0cb9ec692f4)) |
 | 17 | 2026-12-08T02:10:25.033Z | [`1d1b88bc...`](https://ccdexplorer.io/testnet/transaction/1d1b88bc57c26c7f4b9c00673ff5a2c58472fd6c42140a78eca52ddf224b7610) | 1491 | `38ceEmFs...` | 1 CCD | paid | Paid: 1 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj ([`1d1b88bc...`](https://ccdexplorer.io/testnet/transaction/1d1b88bc57c26c7f4b9c00673ff5a2c58472fd6c42140a78eca52ddf224b7610)) |
 | 18 | 2026-12-08T02:10:59.033Z | [`5406d57e...`](https://ccdexplorer.io/testnet/transaction/5406d57e3224bc1febadcb08c46462b573d90df2f2d3de5e342f8dd5640d60bf) | 1491 | `38ceEmFs...` | 2 CCD | held: AboveThreshold | Paid: 2 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, approved ([`9ce1c4a9...`](https://ccdexplorer.io/testnet/transaction/9ce1c4a9fa6ac9838ae5b69ff3de1a4a25e043f0a13fa62eb9931c3bb7b31dfd)) |
+| 19 | 2026-12-09T02:06:09.470Z | [`6677af6c...`](https://ccdexplorer.io/testnet/transaction/6677af6ce2e158c2da509e63d28cfb956cd10dc19cf82282936c26048ac5702a) | 1491 | `38ceEmFs...` | 1 CCD | paid | Paid: 1 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj ([`6677af6c...`](https://ccdexplorer.io/testnet/transaction/6677af6ce2e158c2da509e63d28cfb956cd10dc19cf82282936c26048ac5702a)) |
+| 20 | 2026-12-09T02:06:19.470Z | [`74826698...`](https://ccdexplorer.io/testnet/transaction/7482669809a332c9ae6b1bcc6b5c574f7d2568cbca0aba72b743b0dd8136364e) | 1491 | `38ceEmFs...` | 2 CCD | held: AboveThreshold | Paid: 2 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, approved ([`adc74a23...`](https://ccdexplorer.io/testnet/transaction/adc74a235847cdb0c50ae0a0878fc4050968bae1640b8d447df1aeebb530c06e)) |
+| 21 | 2026-12-09T02:06:39.470Z | [`b015a930...`](https://ccdexplorer.io/testnet/transaction/b015a930b7270043471cbacbc034a18d721d880ba25ad8449d19b883c20dd441) | 1491 | `38ceEmFs...` | 10 CCD | refused: AbovePerPaymentMax | Refused: AbovePerPaymentMax ([`b015a930...`](https://ccdexplorer.io/testnet/transaction/b015a930b7270043471cbacbc034a18d721d880ba25ad8449d19b883c20dd441)) |
 
 ## Every event
 
@@ -85,3 +88,7 @@ Fees for the guard's transactions: 144.542736 CCD by `3Zzd2HYNqcTLY5JyQEtNNSvDSh
 | 26 | 2026-12-08T02:10:25.033Z | 51818326 | [`1d1b88bc...`](https://ccdexplorer.io/testnet/transaction/1d1b88bc57c26c7f4b9c00673ff5a2c58472fd6c42140a78eca52ddf224b7610) | `3WKk8aPV...` | agent | pay | Paid: requestId 17, payeeAgent 1491, payTo 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, amount 1 CCD, reference 2a418dc296301fa1137a2b22ed298bd0bcdd04449703565ad04f82b1829a6ba9, mode Autonomous |
 | 27 | 2026-12-08T02:10:59.033Z | 51818343 | [`5406d57e...`](https://ccdexplorer.io/testnet/transaction/5406d57e3224bc1febadcb08c46462b573d90df2f2d3de5e342f8dd5640d60bf) | `3WKk8aPV...` | agent | pay | Held: requestId 18, payeeAgent 1491, payTo 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, amount 2 CCD, reason AboveThreshold, payloadHash c3b05a9f29fc551b9f4e8c5b9db0e053e7424b6966dc791441ae12e0baa12617 |
 | 28 | 2026-12-08T02:11:05.033Z | 51818346 | [`9ce1c4a9...`](https://ccdexplorer.io/testnet/transaction/9ce1c4a9fa6ac9838ae5b69ff3de1a4a25e043f0a13fa62eb9931c3bb7b31dfd) | `3Zzd2HYN...` | owner, approver | approve | Paid: requestId 18, payeeAgent 1491, payTo 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, amount 2 CCD, reference f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e, mode Approved |
+| 29 | 2026-12-09T02:06:09.470Z | 51861394 | [`6677af6c...`](https://ccdexplorer.io/testnet/transaction/6677af6ce2e158c2da509e63d28cfb956cd10dc19cf82282936c26048ac5702a) | `3WKk8aPV...` | agent | pay | Paid: requestId 19, payeeAgent 1491, payTo 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, amount 1 CCD, reference 2a418dc296301fa1137a2b22ed298bd0bcdd04449703565ad04f82b1829a6ba9, mode Autonomous |
+| 30 | 2026-12-09T02:06:19.470Z | 51861399 | [`74826698...`](https://ccdexplorer.io/testnet/transaction/7482669809a332c9ae6b1bcc6b5c574f7d2568cbca0aba72b743b0dd8136364e) | `3WKk8aPV...` | agent | pay | Held: requestId 20, payeeAgent 1491, payTo 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, amount 2 CCD, reason AboveThreshold, payloadHash e233665467f0e720826c2ea68a580383bd1e33fb6ec99a9df330e89bcb2b3d1e |
+| 31 | 2026-12-09T02:06:27.470Z | 51861403 | [`adc74a23...`](https://ccdexplorer.io/testnet/transaction/adc74a235847cdb0c50ae0a0878fc4050968bae1640b8d447df1aeebb530c06e) | `3Zzd2HYN...` | owner, approver | approve | Paid: requestId 20, payeeAgent 1491, payTo 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, amount 2 CCD, reference f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e, mode Approved |
+| 32 | 2026-12-09T02:06:39.470Z | 51861409 | [`b015a930...`](https://ccdexplorer.io/testnet/transaction/b015a930b7270043471cbacbc034a18d721d880ba25ad8449d19b883c20dd441) | `3WKk8aPV...` | agent | pay | Refused: requestId 21, payeeAgent 1491, payTo 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj, amount 10 CCD, reason AbovePerPaymentMax |

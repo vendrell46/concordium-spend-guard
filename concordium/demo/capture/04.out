@@ -1,0 +1,16 @@
+1796781976.003	GET http://127.0.0.1:8403/report: 402
+1796781976.003	  asks 2000000 microCCD for agent 1491, paid to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781976.003	  buyer badge: required
+1796781976.003	  payee card: shown; resource http://127.0.0.1:8403/report
+1796781982.005	pay: pending
+1796781982.005	  pending (AboveThreshold): request 20 waits for a human
+1796781982.005	  amount    2 CCD (2000000 microCCD)
+1796781982.005	  receiver  38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj (agent 1491)
+1796781982.005	  expires   2026-12-09T02:11:13.470+00:00
+1796781982.005	  reference f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e
+1796781982.005	  hash      e233665467f0e720826c2ea68a580383bd1e33fb6ec99a9df330e89bcb2b3d1e
+1796781982.005	  The approver reads it from the guard (viewPending 20) and approves that exact payload.
+1796781982.005	  Once it is approved, call pay with this same x402 challenge and url, and paid_tx set to the approval's transaction hash: that pays nothing again, and gives the PAYMENT-SIGNATURE.
+1796781982.005	  x402 reference f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e
+1796781982.005	  transaction 7482669809a332c9ae6b1bcc6b5c574f7d2568cbca0aba72b743b0dd8136364e
+1796781982.005	x402-buy: the tool gave no PAYMENT-SIGNATURE, so there is nothing to retry with

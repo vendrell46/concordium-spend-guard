@@ -1,0 +1,20 @@
+1796781990.791	Guard      <13159,0> (from your config)
+1796781990.791	Request    20, held for AboveThreshold at 2026-12-09T02:06:19.470Z
+1796781990.791	Pay        2 CCD
+1796781990.791	           2000000 microCCD
+1796781990.791	To         38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781990.791	Payee      agent 1491 in the registry <12802,0>
+1796781990.791	  name     "concordium-spend-guard demo seller" (set by its owner: anyone can register any name)
+1796781990.791	  owner    38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781990.791	  identity issued by identity provider 0, "Concordium testnet IP"
+1796781990.791	  wallet   38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj
+1796781990.791	  status   Active, registered 2026-11-25T02:33:05.593Z
+1796781990.791	  URI      "https://raw.githubusercontent.com/vendrell46/concordium-spend-guard/ec1a1ad38d6e" and 58 more characters
+1796781990.791	Reference  f255e4aad802b75437002ec76ea673285a162db92e4acae7d4debfae4ce1c60e
+1796781990.791	Expires    2026-12-09T02:11:13.470Z
+1796781990.791	Hash       e233665467f0e720826c2ea68a580383bd1e33fb6ec99a9df330e89bcb2b3d1e
+1796781990.791	Dry run  the guard pays it if you approve now (it checks the registry and its caps again then)
+1796781990.791	
+1796781990.791	[1G[0JType 20 to approve this payment (anything else stops): [56G20
+1796781990.791	Paid 2 CCD to 38ceEmFsHZutGojTWi5fRQTDeUG8khfxD1bog5ywHksWENrfRj (transaction adc74a235847cdb0c50ae0a0878fc4050968bae1640b8d447df1aeebb530c06e).
+1796781990.791	If the agent asked with an x402 challenge, give it adc74a235847cdb0c50ae0a0878fc4050968bae1640b8d447df1aeebb530c06e: its pay tool takes it as paid_tx and answers with the PAYMENT-SIGNATURE.
